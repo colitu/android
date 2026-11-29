@@ -171,8 +171,16 @@ object ColituApiClient {
      */
     suspend fun postPassive(path: String, body: String): Int = withContext(Dispatchers.IO) {
         if (ColituTokenManager.getAccessToken().isNullOrBlank()) return@withContext -1
+        fun request() = Request.Builder().url(buildUrl(path)).post(body.toRequestBody(JSON_TYPE)).build()
         try {
-            call(Request.Builder().url(buildUrl(path)).post(body.toRequestBody(JSON_TYPE)).build()).use { it.code }
+            val code = call(request()).use { it.code }
+            // An expired access token is renewed once, as for any call: without
+            // it every Gecko report batch came back 401 until something else
+            // renewed the token (2026-11-29: all report calls in 45 min were 401).
+            // A passive call never ends the session itself.
+            if (code != 401 || !ColituTokenManager.isLoggedIn()) return@withContext code
+            if (refreshMutex.withLock { attemptTokenRefresh() } != RefreshOutcome.Renewed) return@withContext code
+            call(request()).use { it.code }
         } catch (e: IOException) {
             -1
         }
