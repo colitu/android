@@ -459,6 +459,9 @@ class ColituController(application: Application) : AndroidViewModel(application)
     init {
         // A stored profile from before "Russian always direct" (tile, widget, Always-on) gets the rules now.
         viewModelScope.launch { ColituVpnRepository.reapplyRuBypassToStoredProfile() }
+        // The last server list, so the app opens at once when the panel cannot be reached
+        // (whitelist mode: the API relay may hold new connections for minutes).
+        if (servers.isEmpty()) com.v2ray.ang.colitu.data.ColituServerCache.decode(store.decodeString(KEY_SERVERS_CACHE))?.let { servers = it }
     }
     var uploadBps by mutableDoubleStateOf(0.0)
         private set
@@ -801,6 +804,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
                 onSuccess = { response ->
                     listLoaded = true
                     servers = response.servers
+                    com.v2ray.ang.colitu.data.ColituServerCache.encode(response.servers)?.let { store.encode(KEY_SERVERS_CACHE, it) }
                     routes = response.multihop
                     offline = false
                     // Through the VPN the panel sees the exit: empty for a node it knows, but a bridge
@@ -1571,6 +1575,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
     }
 
     private val connectGate = com.v2ray.ang.colitu.data.ColituConnectGate()
+    private val whitelistPacer = com.v2ray.ang.colitu.data.ColituWhitelistPacer()
 
     private fun startConnectFlow(fresh: Boolean = false, continuing: Boolean = false) {
         // Who asked (the caller's method), for the log: repeated starts are visible by their source.
@@ -2231,6 +2236,14 @@ class ColituController(application: Application) : AndroidViewModel(application)
         val flapping = configs.mapNotNull { it.protocolType }.filterTo(mutableSetOf()) { flaps.isDemoted(network, server.id, it, now) }
         val autoAll = ColituFlapGuard.demotedLast(automaticOrderForStart(server, configs, probe)) { it.protocolType in flapping }
         forcedProtocol(server)?.let { forced ->
+            // Whitelist: the operator holds new connections to the entry for minutes after a burst, so
+            // attempts go one at a time with growing gaps (0, 30 s, 60 s, 120 s) until one connects.
+            val wait = whitelistPacer.waitMs(android.os.SystemClock.elapsedRealtime())
+            if (wait > 0) {
+                LogUtil.w(AppConfig.TAG, "Colitu: whitelist attempt paced, waiting ${wait / 1000} s")
+                delay(wait)
+            }
+            whitelistPacer.attempted(android.os.SystemClock.elapsedRealtime())
             LogUtil.w(AppConfig.TAG, "Colitu: whitelist connection, only $forced is tried on ${server.id.take(8)}")
             return ColituWhitelistRow.forcedOrder(autoAll) { it.protocolType }
         }
@@ -3177,6 +3190,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
     }.getOrDefault(false)
 
     private fun onConnected(server: ColituServer, config: ColituVpnConfig, guid: String, quiet: Boolean = false) {
+        if (config.protocolType == "vless-reality-relay") whitelistPacer.connected()
         val protocol = config.protocolType
         transport = protocol
         store.encode(KEY_LAST_TRANSPORT, protocol)
@@ -3820,6 +3834,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
         // Another account must not send this one's connection history.
         com.v2ray.ang.colitu.data.ColituAcEvents.clearJournal()
         servers = emptyList()
+        store.removeValueForKey(KEY_SERVERS_CACHE)
         routes = emptyList()
         rotation = null
         rotationStatus = null
@@ -3975,6 +3990,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
         /** ColituConnectMemory: last good server/transport, stalls and penalties per network. */
         private const val KEY_CONNECT_MEMORY = "connect_memory_v2"
         private const val KEY_CLIENT_COUNTRY = "client_country"
+        private const val KEY_SERVERS_CACHE = "servers_cache_v1"
         private const val KEY_CLIENT_NETWORK = "client_network"
         /** ColituNetworkRecord: the panel's network token and hints of the last network seen with the VPN off. */
         private const val KEY_NETWORK_RECORD = "network_record"

@@ -97,7 +97,17 @@ object XrayMobileAdapter {
             },
         ) { "CONFIG_SECURITY_INVALID" }
         val outbound = when (protocol) {
-            "vless-reality", "vless-xhttp", "vless-ws", "vless-reality-relay" -> vless(host, port, credentials, transport, security)
+            "vless-reality-relay" -> if (whitelistMux(security)) {
+                // Whitelist mux: the relay exit also holds a flow-less twin of every account
+                // (id derived from the panel's id), so one TCP carries every stream and the
+                // operator's filter sees one connection instead of a burst (2026-12-06,
+                // Android froze after the first connection on Rostelecom/Tele2).
+                val twin = credentials.deepCopy().apply { addProperty("uuid", whitelistMuxId(credentials.requiredString("uuid"))) }
+                vless(host, port, twin, transport, security, mux = true)
+            } else {
+                vless(host, port, credentials, transport, security)
+            }
+            "vless-reality", "vless-xhttp", "vless-ws" -> vless(host, port, credentials, transport, security)
             "trojan" -> trojan(host, port, credentials, transport, security)
             "hysteria2" -> hysteria2(host, port, credentials, transport, security)
             else -> shadowsocks(host, port, credentials)
@@ -305,7 +315,22 @@ object XrayMobileAdapter {
         else -> ColituLoc["transport.other"]
     }
 
-    private fun vless(host: String, port: Int, c: JsonObject, t: JsonObject, s: JsonObject) = JsonObject().apply {
+    // Relays whose exit holds the flow-less twins, by SNI; any other relay keeps Vision as before.
+    // The names come in at build time (WL_MUX_SNI / COLITU_WL_MUX_SNI), kept out of the public repository.
+    @Volatile
+    internal var whitelistMuxNames: Set<String> = muxNames(com.v2ray.ang.BuildConfig.COLITU_WL_MUX_SNI)
+
+    internal fun muxNames(raw: String): Set<String> =
+        raw.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+
+    internal fun whitelistMux(security: JsonObject): Boolean =
+        security.optString("server_name")?.lowercase() in whitelistMuxNames
+
+    /** Id of the flow-less twin: UUID v3 of "colitu-wlmux:<id>" (the exit derives it the same way). */
+    internal fun whitelistMuxId(id: String): String =
+        java.util.UUID.nameUUIDFromBytes("colitu-wlmux:$id".toByteArray(Charsets.UTF_8)).toString()
+
+    private fun vless(host: String, port: Int, c: JsonObject, t: JsonObject, s: JsonObject, mux: Boolean = false) = JsonObject().apply {
         addProperty("tag", "proxy")
         addProperty("protocol", "vless")
         add("settings", JsonObject().apply {
@@ -318,13 +343,22 @@ object XrayMobileAdapter {
                             addProperty("id", c.requiredString("uuid"))
                             addProperty("encryption", "none")
                             // Vision only works on raw TCP; ws/grpc must go without a flow.
-                            if (t.requiredString("type") == "tcp") addProperty("flow", "xtls-rprx-vision")
+                            // Mux and Vision exclude each other: the mux exit has no flow.
+                            if (!mux && t.requiredString("type") == "tcp") addProperty("flow", "xtls-rprx-vision")
                         })
                     })
                 })
             })
         })
         add("streamSettings", stream(t, s, host))
+        if (mux) {
+            add("mux", JsonObject().apply {
+                addProperty("enabled", true)
+                addProperty("concurrency", 8)
+                addProperty("xudpConcurrency", 8)
+                addProperty("xudpProxyUDP443", "reject")
+            })
+        }
     }
 
     private fun trojan(host: String, port: Int, c: JsonObject, t: JsonObject, s: JsonObject) = JsonObject().apply {

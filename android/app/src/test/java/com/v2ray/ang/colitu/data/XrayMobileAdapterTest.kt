@@ -432,4 +432,47 @@ class XrayMobileAdapterTest {
         assertEquals("xtls-rprx-vision", user.get("flow").asString)
         assertFalse(ColituMultihop.isVless("vless-reality-relay"))
     }
+
+    @Test
+    fun whitelistRelayUsesFlowlessTwinWithMux() {
+        val source = envelope()
+        val payload = source.getAsJsonObject("profile").getAsJsonObject("payload")
+        payload.addProperty("protocol", "vless-reality-relay")
+        payload.getAsJsonObject("endpoint").addProperty("host", "192.0.2.10")
+        payload.add("transport", JsonParser.parseString("""{"type":"tcp"}"""))
+        payload.add("security", JsonParser.parseString("""{"type":"reality","server_name":"wl.example.test","public_key":"pk","short_id":"ab","fingerprint":"chrome"}"""))
+        val saved = XrayMobileAdapter.whitelistMuxNames
+        XrayMobileAdapter.whitelistMuxNames = XrayMobileAdapter.muxNames(" WL.example.test , other.example.test")
+        val result = try { XrayMobileAdapter.render(source, now) } finally { XrayMobileAdapter.whitelistMuxNames = saved }
+        val outbound = JsonParser.parseString(requireNotNull(result.rawConfig)).asJsonObject.getAsJsonArray("outbounds")[0].asJsonObject
+        val reality = outbound.getAsJsonObject("streamSettings").getAsJsonObject("realitySettings")
+        assertEquals("wl.example.test", reality.get("serverName").asString)
+        val user = outbound.getAsJsonObject("settings").getAsJsonArray("vnext")[0].asJsonObject.getAsJsonArray("users")[0].asJsonObject
+        assertFalse(user.has("flow"))
+        // Same derivation as the exit (colitu-wlmux-sync): UUID v3 of "colitu-wlmux:" + id.
+        assertEquals(XrayMobileAdapter.whitelistMuxId("11111111-1111-4111-8111-111111111111"), user.get("id").asString)
+        assertEquals("45bddc7c-8f94-3550-bceb-dcb56b57d5cf", XrayMobileAdapter.whitelistMuxId("22222222-2222-4222-8222-222222222222"))
+        val mux = outbound.getAsJsonObject("mux")
+        assertTrue(mux.get("enabled").asBoolean)
+        assertEquals(8, mux.get("concurrency").asInt)
+        assertEquals("pk", reality.get("publicKey").asString)
+    }
+
+    @Test
+    fun relayNotNamedForMuxKeepsVision() {
+        val source = envelope()
+        val payload = source.getAsJsonObject("profile").getAsJsonObject("payload")
+        payload.addProperty("protocol", "vless-reality-relay")
+        payload.add("transport", JsonParser.parseString("""{"type":"tcp"}"""))
+        payload.add("security", JsonParser.parseString("""{"type":"reality","server_name":"plain.example.test","public_key":"pk","short_id":"ab","fingerprint":"chrome"}"""))
+        val saved = XrayMobileAdapter.whitelistMuxNames
+        XrayMobileAdapter.whitelistMuxNames = XrayMobileAdapter.muxNames("wl.example.test")
+        val result = try { XrayMobileAdapter.render(source, now) } finally { XrayMobileAdapter.whitelistMuxNames = saved }
+        val outbound = JsonParser.parseString(requireNotNull(result.rawConfig)).asJsonObject.getAsJsonArray("outbounds")[0].asJsonObject
+        val user = outbound.getAsJsonObject("settings").getAsJsonArray("vnext")[0].asJsonObject.getAsJsonArray("users")[0].asJsonObject
+        assertEquals("xtls-rprx-vision", user.get("flow").asString)
+        assertEquals("11111111-1111-4111-8111-111111111111", user.get("id").asString)
+        assertFalse(outbound.has("mux"))
+        assertTrue(XrayMobileAdapter.muxNames(" , ").isEmpty())
+    }
 }

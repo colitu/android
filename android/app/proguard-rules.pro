@@ -26,3 +26,8 @@
 -keep,allowobfuscation,allowshrinking class com.google.gson.reflect.TypeToken
 -keep,allowobfuscation,allowshrinking class * extends com.google.gson.reflect.TypeToken
 -dontwarn sun.misc.**
+
+# ColituServerCache stores the server list with Gson (reflection): keep the fields as they are.
+-keep class com.v2ray.ang.colitu.data.ColituServer { <fields>; }
+-keep class com.v2ray.ang.colitu.data.ColituRoute { <fields>; }
+-keep class com.v2ray.ang.colitu.data.ColituRouteEndpoint { <fields>; }

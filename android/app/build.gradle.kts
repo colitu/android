@@ -29,6 +29,12 @@ if (releaseSigningRequired && mirrors.isBlank()) {
 }
 // Built-in API relays (`id|host:port|sni|region|wl;...`), kept out of the public repository like the mirrors. Optional.
 val relays = secret("RELAYS", "COLITU_RELAYS").orEmpty()
+// SNI names (comma separated) of whitelist relays whose exit takes the flow-less mux twin, kept out of
+// the public repository like the mirrors. Empty: every relay keeps Vision (no whitelist mux).
+val wlMuxSni = secret("WL_MUX_SNI", "COLITU_WL_MUX_SNI").orEmpty()
+if (releaseSigningRequired && wlMuxSni.isBlank()) {
+    logger.warn("WL_MUX_SNI (signing.properties) or COLITU_WL_MUX_SNI is empty: whitelist relays build without mux")
+}
 
 android {
     namespace = "com.v2ray.ang"
@@ -40,8 +46,8 @@ android {
         applicationId = "com.colitulu"
         minSdk = 24
         targetSdk = 36
-        versionCode = 32400
-        versionName = "3.2.4"
+        versionCode = 32500
+        versionName = "3.2.5"
         multiDexEnabled = true
 
         val abiFilterList = (properties["ABI_FILTERS"] as? String)?.split(';')
@@ -84,6 +90,7 @@ android {
         buildConfigField("String", "COLITU_XMUX_TEST", "\"" + (providers.gradleProperty("colituXmuxTest").orNull ?: "").replace("\"", "") + "\"")
         // Adaptive Connect 3.0 (hinted start order + recovery set): off unless -PcolituAdaptiveConnect3=true. See ColituFeatures.
         buildConfigField("boolean", "COLITU_ADAPTIVE_CONNECT_3", (providers.gradleProperty("colituAdaptiveConnect3").orNull == "true").toString())
+        buildConfigField("String", "COLITU_WL_MUX_SNI", "\"" + wlMuxSni.replace("\"", "").replace("\\", "") + "\"")
     }
 
     signingConfigs {
