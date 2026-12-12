@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.tencent.mmkv.MMKV
+import kotlinx.coroutines.launch
 
 /**
  * Optional ad and tracker blocking. When it is on, every DNS lookup of the
@@ -55,19 +56,85 @@ object ColituAdBlock {
     }
 
     /**
-     * Keeps the resolvers of a bootstrap answer (`ad_block.doh`). Only a
-     * non-empty list replaces the stored one: an answer without the field (an
-     * older panel) or with an empty list (a panel whose list is not set) never
-     * turns ad blocking off, like on Windows and Linux.
+     * Keeps the resolvers of a bootstrap answer (`ad_block.doh`). An answer
+     * without the field (an older panel) changes nothing. An empty list is the
+     * panel switching ad blocking off (Y20): the stored list is cleared, so
+     * [available] turns false and the switch is hidden, like on Windows.
      */
     fun remember(bootstrap: JsonObject) {
-        val servers = serversOf(bootstrap)?.takeIf { it.isNotEmpty() } ?: return
+        val servers = serversOf(bootstrap) ?: return
         val value = servers.joinToString(",")
-        if (store.decodeString(KEY_SERVERS) == value) return
+        if (store.decodeString(KEY_SERVERS).orEmpty() == value) return
         store.encode(KEY_SERVERS, value)
         memo = servers to hostsOf(servers)
+        health.reset()
         changes.value++
     }
+
+    /** Whether the resolvers answer while a tunnel runs (Y20); paused, the next tunnel gets normal DNS. */
+    val health = ColituAdBlockHealth()
+
+    /** On, and not paused because its resolvers stopped answering: what the next tunnel is built with. */
+    val active: Boolean get() = enabled && !health.paused
+
+    /** An A question for example.com, id 0x434F ("CO"), recursion desired (same as Windows). */
+    internal val PROBE_QUERY: ByteArray = byteArrayOf(
+        0x43, 0x4F, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x07, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(), 'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+        0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0x00, 0x00, 0x01, 0x00, 0x01,
+    )
+
+    /** [server] with the probe question as its RFC 8484 `dns` parameter (base64url, no padding). */
+    internal fun probeUrl(server: String): String {
+        val dns = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(PROBE_QUERY)
+        val query = runCatching { java.net.URI(server).rawQuery }.getOrNull()
+        return if (query.isNullOrEmpty()) "${server.trimEnd('?')}?dns=$dns" else "$server&dns=$dns"
+    }
+
+    /** A DNS answer to [PROBE_QUERY]: same id, response bit set. A captive portal's HTML page is not one. */
+    internal fun isProbeAnswer(body: ByteArray): Boolean =
+        body.size >= 12 && body[0] == PROBE_QUERY[0] && body[1] == PROBE_QUERY[1] && (body[2].toInt() and 0x80) != 0
+
+    /**
+     * Asks every [servers] at once through the tunnel's loopback SOCKS inbound
+     * ([proxy]); true as soon as one answers within [timeoutMs]. Nothing of the
+     * user's lookups is sent: the question is always example.com.
+     */
+    suspend fun anyServerAnswers(servers: List<String>, proxy: com.v2ray.ang.colitu.api.LocalProxy, timeoutMs: Long): Boolean =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (servers.isEmpty()) return@withContext false
+            com.v2ray.ang.colitu.api.ColituSocksAuth.install(proxy)
+            val client = okhttp3.OkHttpClient.Builder()
+                .proxy(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", proxy.port)))
+                .callTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                    kotlinx.coroutines.coroutineScope {
+                        val first = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                        val asks = servers.map { server ->
+                            launch {
+                                val ok = runCatching {
+                                    client.newCall(
+                                        okhttp3.Request.Builder().url(probeUrl(server)).header("Accept", "application/dns-message").build(),
+                                    ).execute().use { response -> response.isSuccessful && isProbeAnswer(response.body?.bytes() ?: ByteArray(0)) }
+                                }.getOrDefault(false)
+                                if (ok) first.complete(true)
+                            }
+                        }
+                        launch { asks.forEach { it.join() }; first.complete(false) }
+                        val answered = first.await()
+                        // The other servers' calls are blocking: cancel them so the scope ends now.
+                        client.dispatcher.cancelAll()
+                        answered
+                    }
+                } ?: false
+            } finally {
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
+            }
+        }
 
     /** `ad_block.doh` of a bootstrap answer (valid resolvers only), null when the answer has no such field. */
     internal fun serversOf(bootstrap: JsonObject): List<String>? {
@@ -161,9 +228,9 @@ object ColituAdBlock {
     /**
      * [raw] with Xray answering DNS itself: port-53 traffic from the tunnel
      * goes to a `dns` outbound, and Xray resolves through [dohServers] over the
-     * proxy. Returns [raw] unchanged when blocking is off.
+     * proxy. Returns [raw] unchanged when blocking is off or paused ([active]).
      */
-    fun apply(raw: String, on: Boolean = enabled, servers: List<String> = dohServers): String {
+    fun apply(raw: String, on: Boolean = active, servers: List<String> = dohServers): String {
         if (!on || servers.isEmpty()) return raw
         val json = JsonParser.parseString(raw).asJsonObject
         json.add("dns", JsonObject().apply {

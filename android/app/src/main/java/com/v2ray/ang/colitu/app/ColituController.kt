@@ -26,7 +26,10 @@ import com.v2ray.ang.colitu.api.ColituClock
 import com.v2ray.ang.colitu.api.ColituAuthEvents
 import com.v2ray.ang.colitu.api.ColituTokenManager
 import com.v2ray.ang.colitu.data.ClientBootstrapPolicy
+import com.v2ray.ang.colitu.api.ColituLocalProxy
 import com.v2ray.ang.colitu.data.ColituAdBlock
+import com.v2ray.ang.colitu.data.ColituAdBlockChange
+import com.v2ray.ang.colitu.data.ColituAdBlockHealth
 import com.v2ray.ang.colitu.data.ColituFingerprint
 import com.v2ray.ang.colitu.data.ColituIpBlock
 import com.v2ray.ang.colitu.data.ColituTlsProbe
@@ -424,6 +427,9 @@ class ColituController(application: Application) : AndroidViewModel(application)
     /** The panel has named ad-blocking resolvers; the switch is shown only then. */
     var adBlockAvailable by mutableStateOf(ColituAdBlock.available)
         private set
+    /** Ad blocking is on but paused: its resolvers stopped answering, the tunnel uses normal DNS (Y20). */
+    var adBlockPaused by mutableStateOf(false)
+        private set
     /** Advanced mode shows split tunneling, privacy mode, multihop and the rest; Simple hides them (ColituUiMode). */
     var advancedMode by mutableStateOf(ColituUiMode.advanced)
         private set
@@ -657,6 +663,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
             ColituAdBlock.changes.collect {
                 adBlockAvailable = ColituAdBlock.available
                 adBlock = ColituAdBlock.enabled
+                adBlockPaused = ColituAdBlock.health.paused
             }
         }
         viewModelScope.launch {
@@ -2868,7 +2875,55 @@ class ColituController(application: Application) : AndroidViewModel(application)
         verifyJob = viewModelScope.launch {
             // Keep the cached profile current for the next instant connect.
             if (fromCache) safeCall { fetchCandidates(actual) }
+            // Ends with this session; cancelled with verifyJob on a reconnect.
+            launch { watchAdBlockDns(actual.id) }
             config.protocolType?.let { watchTransport(actual, it) }
+        }
+    }
+
+    /**
+     * Y20: while ad blocking is on, checks that its DNS servers still answer,
+     * through the tunnel's SOCKS inbound like the apps' own traffic. A dead
+     * resolver takes every name lookup down ("VPN on, internet gone"), so after
+     * [ColituAdBlockHealth.MISSES_TO_PAUSE] silent checks (the tunnel itself
+     * working) ad blocking pauses and the tunnel is rebuilt with normal DNS;
+     * a recheck every 10 minutes brings it back. Nothing of the user's lookups
+     * is sent or logged: the question is always example.com.
+     */
+    private suspend fun watchAdBlockDns(serverId: String) {
+        val health = ColituAdBlock.health
+        while (connected && connectedServerId == serverId) {
+            delay(ADBLOCK_WATCH_TICK_MS)
+            if (!connected || connectedServerId != serverId) return
+            if (!ColituAdBlock.enabled) continue
+            if (!health.due(android.os.SystemClock.elapsedRealtime())) continue
+            // Offline, Doze or a network change: a silent resolver would say nothing.
+            if (underlyingNetworks() == null || deviceIdle()) continue
+            val proxy = ColituLocalProxy.activeTunnel() ?: continue
+            val answered = ColituAdBlock.anyServerAnswers(ColituAdBlock.dohServers, proxy, ADBLOCK_PROBE_TIMEOUT_MS)
+            if (!connected || connectedServerId != serverId) return
+            // A dead tunnel is watchTransport's: only a working tunnel makes a silent resolver count.
+            if (!answered && verifyTunnel(STALL_PROBE_TIMEOUT_MS) < 0) continue
+            if (!answered && !health.paused) {
+                LogUtil.w(AppConfig.TAG, "Colitu: ad-blocking DNS did not answer (${health.missCount + 1}/${ColituAdBlockHealth.MISSES_TO_PAUSE})")
+            }
+            when (health.record(answered, android.os.SystemClock.elapsedRealtime())) {
+                ColituAdBlockChange.Paused -> {
+                    LogUtil.w(AppConfig.TAG, "Colitu: ad blocking paused: its DNS servers stopped answering, reconnecting with normal DNS")
+                    adBlockPaused = true
+                    showToast(ColituLoc["warn.adBlockPaused"], error = true)
+                    startConnectFlow()
+                    return
+                }
+                ColituAdBlockChange.Resumed -> {
+                    LogUtil.w(AppConfig.TAG, "Colitu: ad-blocking DNS answers again, reconnecting with ad blocking")
+                    adBlockPaused = false
+                    showToast(ColituLoc["info.adBlockBack"], error = false)
+                    startConnectFlow()
+                    return
+                }
+                ColituAdBlockChange.None -> Unit
+            }
         }
     }
 
@@ -3744,6 +3799,9 @@ class ColituController(application: Application) : AndroidViewModel(application)
         if (adBlock == value) return
         adBlock = value
         ColituAdBlock.enabled = value
+        // The user's switch starts over: on means try the resolvers again.
+        ColituAdBlock.health.reset()
+        adBlockPaused = false
         if (connected || status == VpnStatus.Connecting) {
             showToast(ColituLoc[if (value) "settings.adBlockOn" else "settings.adBlockOff"], error = false)
             startConnectFlow()
@@ -4120,6 +4178,10 @@ class ColituController(application: Application) : AndroidViewModel(application)
         private const val STALL_PROBE_INTERVAL_MS = 5_000L
         /** A check through a working tunnel answers in well under a second. */
         private const val STALL_PROBE_TIMEOUT_MS = 3_000L
+        /** How often the ad-blocking DNS watch looks whether a check is due ([ColituAdBlockHealth] sets the pace). */
+        private const val ADBLOCK_WATCH_TICK_MS = 5_000L
+        /** One check of the ad-blocking resolvers, all at once (same as Windows). */
+        private const val ADBLOCK_PROBE_TIMEOUT_MS = 6_000L
         /** The watcher's pace while a miss waits for confirmation. */
         private const val STALL_CONFIRM_INTERVAL_MS = 1_000L
         private const val STALL_PROBE_FAILURES = 3

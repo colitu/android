@@ -265,6 +265,10 @@ fun AccountTab(
                 value = c.adBlock,
                 onChange = { c.setAdBlockEnabled(it) },
             )
+            // Y20: its resolvers stopped answering; the tunnel uses normal DNS until they answer again.
+            if (c.adBlock && c.adBlockPaused) {
+                CText(loc["settings.adBlockPaused"], ColituText.small, color = ColituColors.warning, maxLines = 3, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
         }
         Spacer(Modifier.height(8.dp))
         Column(Modifier.bringIntoViewRequester(privacyRow)) {
