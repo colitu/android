@@ -161,6 +161,7 @@ object CoreServiceManager {
             val message = e.message?.takeUnless { it.isBlank() } ?: e.javaClass.simpleName
             LogUtil.e(AppConfig.TAG, "StartCore-Manager: $message", e)
             if (reportFailure) {
+                com.v2ray.ang.colitu.app.ColituStartAck.markFailed(SystemClock.elapsedRealtime(), message)
                 MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_START_FAILURE, message)
                 NotificationManager.cancelNotification()
             }
@@ -225,6 +226,7 @@ object CoreServiceManager {
         }
 
         colituStore.encode(AppConfig.PREF_COLITU_CONNECTED_AT, System.currentTimeMillis())
+        com.v2ray.ang.colitu.app.ColituStartAck.markStarted(SystemClock.elapsedRealtime())
         MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_START_SUCCESS, "")
         WidgetProvider.refresh(service, true)
         NotificationManager.startSpeedNotification(currentConfig)

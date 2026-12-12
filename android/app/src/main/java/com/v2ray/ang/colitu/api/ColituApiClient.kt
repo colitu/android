@@ -82,6 +82,27 @@ object ColituApiClient {
         .followSslRedirects(false)
         .build()
 
+    /**
+     * Closes the idle pooled API connections (calls in flight are untouched).
+     * While the app was frozen or the phone slept the server closed them (idle
+     * timeout) or the network dropped them, and OkHttp cannot see that on an
+     * HTTP/2 connection before using it; with retryOnConnectionFailure(false)
+     * the first call after waking (often POST /auth/refresh, never retried)
+     * then failed as "can't reach Colitu". Called when the app comes to the
+     * front and when the network appears or goes.
+     */
+    fun dropIdleConnections() {
+        // Closing a TLS socket may write (close_notify): never on the main thread.
+        Thread({
+            runCatching {
+                httpClient.connectionPool.evictAll()
+                refreshClient.connectionPool.evictAll()
+                listClient.connectionPool.evictAll()
+                probeClient.connectionPool.evictAll()
+            }
+        }, "colitu-api-evict").start()
+    }
+
     init {
         ColituEndpoints.prober = { request ->
             runCatching { callOnce(request, probeClient).use { it.isSuccessful } }.getOrDefault(false)

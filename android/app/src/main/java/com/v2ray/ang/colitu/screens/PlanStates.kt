@@ -327,9 +327,24 @@ fun rememberLockdownState(): LockdownState? {
     return state
 }
 
+/**
+ * Opens Android's VPN settings. Many Android TV builds have no such screen; the tap used to
+ * do nothing there (2026-12-11, "Sürekli koruma açılmıyor"). Then the general settings open,
+ * or, when even those are missing, a short note says the device does not offer it.
+ */
 fun openVpnSettings(context: Context) {
-    runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    val opened = listOf(Settings.ACTION_VPN_SETTINGS, Settings.ACTION_SETTINGS).any { action ->
+        runCatching { context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+    }
+    val vpnScreen = vpnSettingsAvailable(context)
+    if (!opened || !vpnScreen) {
+        android.widget.Toast.makeText(context, ColituLoc["kill.noVpnSettings"], android.widget.Toast.LENGTH_LONG).show()
+    }
 }
+
+/** False on devices (most Android TVs) without the system VPN settings screen. */
+fun vpnSettingsAvailable(context: Context): Boolean =
+    runCatching { Intent(Settings.ACTION_VPN_SETTINGS).resolveActivity(context.packageManager) != null }.getOrDefault(true)
 
 /**
  * Android has no app-level kill switch: only the system's Always-on VPN with

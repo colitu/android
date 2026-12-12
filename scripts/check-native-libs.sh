@@ -3,7 +3,7 @@
 # any ABI it ships. A dependency that silently drops an ABI (MMKV 2.x has no
 # armeabi-v7a/x86) would otherwise build fine and crash on those devices.
 #
-# Usage: scripts/check-native-libs.sh <apk-or-aab> [...]
+# Usage: [REQUIRE_GECKO=1] scripts/check-native-libs.sh <apk-or-aab> [...]
 #   Colitu_<version>_<abi>.apk  -> that ABI
 #   *_universal.apk             -> every ABI
 #   *.aab                       -> arm64-v8a, armeabi-v7a (the Play build is ARM
@@ -12,6 +12,10 @@ set -euo pipefail
 
 ABIS=(arm64-v8a armeabi-v7a x86 x86_64)
 LIBS=(libmmkv.so libgojni.so libhev-socks5-tunnel.so libcolituengine.so libcslclient.so)
+# gecko-client is built from a private repository (scripts/build-gecko.sh), so the public CI
+# cannot have it. Release builds made by Colitu set REQUIRE_GECKO=1: Android 3.2.5 shipped
+# without it and the app reported "gecko-client missing" (2026-12-11, ticket 4c6a15d7).
+if [ "${REQUIRE_GECKO:-0}" = 1 ]; then LIBS+=(libgeckoclient.so); fi
 
 [ "$#" -gt 0 ] || { echo "usage: $0 <apk-or-aab> [...]" >&2; exit 2; }
 

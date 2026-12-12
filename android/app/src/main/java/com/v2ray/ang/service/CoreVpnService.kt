@@ -132,6 +132,8 @@ class CoreVpnService : VpnService(), ServiceControl {
         LogUtil.i(AppConfig.TAG, "StartCore-VPN: Service command received")
         // The UI tells a process that never started (no answer at all) from a slow tunnel by this.
         MessageUtil.sendMsg2UI(this, AppConfig.MSG_COLITU_SERVICE_ALIVE, "")
+        // Also in the shared store: the broadcast may be held back while the app is in the background.
+        com.v2ray.ang.colitu.app.ColituStartAck.markAlive(android.os.SystemClock.elapsedRealtime())
         NotificationManager.showNotification(null)
 
         // Android starts the service by itself for Always-on VPN and after the

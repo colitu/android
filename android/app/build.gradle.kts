@@ -46,8 +46,8 @@ android {
         applicationId = "com.colitulu"
         minSdk = 24
         targetSdk = 36
-        versionCode = 32500
-        versionName = "3.2.5"
+        versionCode = 32600
+        versionName = "3.2.6"
         multiDexEnabled = true
 
         val abiFilterList = (properties["ABI_FILTERS"] as? String)?.split(';')

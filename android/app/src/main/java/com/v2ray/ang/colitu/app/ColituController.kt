@@ -488,6 +488,9 @@ class ColituController(application: Application) : AndroidViewModel(application)
 
     private var connectJob: Job? = null
     private var verifyJob: Job? = null
+
+    /** Wakes the mid-session stall watch ([watchTransport]) at once; sent by [onForeground]. */
+    private val watchNudge = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private var pollJob: Job? = null
     private var pendingStart: CompletableDeferred<String?>? = null
     /** The VPN service answered the running start's command ([AppConfig.MSG_COLITU_SERVICE_ALIVE]). */
@@ -684,6 +687,18 @@ class ColituController(application: Application) : AndroidViewModel(application)
 
     /** Called from the activity's onStart/onStop: refresh while visible. */
     fun onForeground() {
+        // Check the running tunnel now rather than at the watch's next turn (up to 30 s on TCP).
+        if (connected) watchNudge.trySend(Unit)
+        com.v2ray.ang.colitu.api.ColituApiClient.dropIdleConnections()
+        // The automatic reconnects ran out while the app was in the background (ENGINE_NOT_STARTED
+        // there, ticket 4c6a15d7): the user opening the app reconnects instead of a tap.
+        if (resumeAllowed()) viewModelScope.launch {
+            if (!deviceOnline() || !resumeAllowed()) return@launch
+            resumeOnNetwork = false
+            LogUtil.w(AppConfig.TAG, "Colitu: app in front after the reconnects ran out, reconnecting")
+            reconnectAttempt = 0
+            scheduleReconnect()
+        }
         MessageUtil.sendMsg2Service(getApplication(), AppConfig.MSG_REGISTER_CLIENT, "")
         pollJob?.cancel()
         startRotationPoll()
@@ -1062,8 +1077,14 @@ class ColituController(application: Application) : AndroidViewModel(application)
     }.getOrDefault(false)
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = onNetworkChanged()
-        override fun onLost(network: Network) = onNetworkChanged()
+        override fun onAvailable(network: Network) {
+            com.v2ray.ang.colitu.api.ColituApiClient.dropIdleConnections()
+            onNetworkChanged()
+        }
+        override fun onLost(network: Network) {
+            com.v2ray.ang.colitu.api.ColituApiClient.dropIdleConnections()
+            onNetworkChanged()
+        }
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = onNetworkChanged()
     }
     private var networkCallbackRegistered = false
@@ -2664,6 +2685,30 @@ class ColituController(application: Application) : AndroidViewModel(application)
     }
 
 
+    /**
+     * The service's answer to the start that began at [since]: "" started, a failure code, or a
+     * timeout code after [START_TIMEOUT_MS]. The broadcast answer is the fast path; the shared
+     * store ([ColituStartAck]) is read every [START_ACK_POLL_MS] too, because Android 14+ may hold
+     * a broadcast back while the app is in the background (a started core looked like
+     * ENGINE_NOT_STARTED and the reconnect gave up, ticket 4c6a15d7).
+     */
+    private suspend fun awaitStart(started: CompletableDeferred<String?>, since: Long): String {
+        val deadline = since + START_TIMEOUT_MS
+        while (true) {
+            val left = deadline - android.os.SystemClock.elapsedRealtime()
+            if (left > 0) {
+                withTimeoutOrNull(minOf(left, START_ACK_POLL_MS)) { started.await() }?.let { return it }
+            }
+            val seen = ColituStartAck.read(store, since)
+            if (seen.alive) serviceCommandSeen = true
+            seen.result?.let {
+                LogUtil.w(AppConfig.TAG, "Colitu: start answer read from the shared store (broadcast late): ${it.ifEmpty { "started" }}")
+                return it
+            }
+            if (left <= 0) return ColituEngineStart.timeoutCode(serviceCommandSeen)
+        }
+    }
+
     /** Imports [config] (with [spare]) and starts the core; the profile's guid, or null when it did not start. */
     private suspend fun startCore(context: Application, plainConfig: ColituVpnConfig, plainSpare: ColituVpnConfig?): String? {
         // The fingerprint chosen for this network goes into the TLS transports (primary and spare alike).
@@ -2678,7 +2723,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
         serviceCommandSeen = false
         val startAt = android.os.SystemClock.elapsedRealtime()
         CoreServiceManager.startVService(context, guid)
-        val startError = withTimeoutOrNull(START_TIMEOUT_MS) { started.await() } ?: ColituEngineStart.timeoutCode(serviceCommandSeen)
+        val startError = awaitStart(started, startAt)
         pendingStart = null
         if (startError == ColituEngineStart.ENGINE_NOT_STARTED) {
             // Android never started the VPN service process (seen: "Pending, app=null"): every
@@ -2866,16 +2911,25 @@ class ColituController(application: Application) : AndroidViewModel(application)
         var lastDeferral: String? = null
         var swapDeferredSince = 0L
         var lastNetworks: Set<String>? = null
+        // After a network change the next probe comes at the fast pace, not
+        // TCP_WATCH_SLOW_MS later (Wi-Fi rejoined after sleep, mobile data back).
+        var recheckSoon = false
+        // A nudge from before this watch (an earlier session) says nothing about it.
+        watchNudge.tryReceive()
         val started = android.os.SystemClock.elapsedRealtime()
         while (connected && transport == protocol && connectedServerId == server.id) {
-            val fast = protocol == "hysteria2" || android.os.SystemClock.elapsedRealtime() - started < TCP_WATCH_FAST_MS || failures > 0
+            val fast = protocol == "hysteria2" || android.os.SystemClock.elapsedRealtime() - started < TCP_WATCH_FAST_MS || failures > 0 || recheckSoon
+            recheckSoon = false
             // A miss waiting for confirmation is checked again after a second: an outage is called
             // about 10 s after it is first seen instead of 20-30 s (5 s pace, probes in turn).
             val confirming = ColituTransportOrder.confirmingMiss(failures, if (spareDead) KNOWN_DEAD_SPARE_FAILURES else STALL_PROBE_FAILURES) ||
                 (!primaryRecorded && ColituTransportOrder.confirmingMiss(primaryMisses, STALL_PROBE_FAILURES))
             val pause = ColituTransportOrder.watchDelayMs(confirming, fast, STALL_CONFIRM_INTERVAL_MS, STALL_PROBE_INTERVAL_MS, TCP_WATCH_SLOW_MS)
             val sleptFrom = android.os.SystemClock.elapsedRealtime()
-            delay(pause)
+            // The app coming to the front (onForeground) cuts the wait short:
+            // the tunnel may have died while the phone slept, and until it is
+            // replaced the app's own API calls fail too ("can't reach Colitu").
+            withTimeoutOrNull(pause) { watchNudge.receive() }
             // This watcher runs in the app's process: while the system keeps it frozen
             // in the background (or the CPU sleeps) a stall is only seen once it runs
             // again. The warm spare inside the core does not wait for it.
@@ -2896,6 +2950,8 @@ class ColituController(application: Application) : AndroidViewModel(application)
             // Offline, airplane mode, Doze or a network change in progress:
             // the misses would say nothing about the transport.
             if (networks == null || networks != lastNetworks || deviceIdle()) {
+                // A network that is new (not the first look) is probed again soon.
+                recheckSoon = lastNetworks != null && networks != null && networks != lastNetworks
                 lastNetworks = networks
                 failures = 0
                 continue
@@ -4017,6 +4073,8 @@ class ColituController(application: Application) : AndroidViewModel(application)
         // server 20 s, a whole automatic connect 45 s over at most 3 servers.
         /** A cold service start on a slow TV stick (interface, Xray, hev) needs a few seconds. */
         private const val START_TIMEOUT_MS = 7_000L
+        /** How often [awaitStart] reads the shared store while the broadcast answer is missing. */
+        private const val START_ACK_POLL_MS = 250L
         private const val TRANSPORT_BUDGET_MS = 8_000L
         /** The traffic check never gets less: QUIC/TLS through a fresh tunnel plus the endpoint's TLS. */
         private const val MIN_VERIFY_MS = 4_000L
