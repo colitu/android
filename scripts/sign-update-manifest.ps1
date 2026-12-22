@@ -98,7 +98,8 @@ function Get-ApkCerts([string]$path) {
     $tool = Find-Apksigner
     $out = & $tool verify --print-certs $path 2>&1
     if ($LASTEXITCODE -ne 0) { throw "apksigner rejected ${path}: $out" }
-    @($out | Select-String -Pattern "Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F:]+)" | ForEach-Object { NormalizeCert $_.Matches[0].Groups[1].Value })
+    # build-tools up to 36 print "Signer #1 certificate …", 37 prints "V2 Signer: certificate …" (once per scheme).
+    @($out | Select-String -Pattern "Signer(?: #\d+|:) certificate SHA-256 digest: ([0-9a-fA-F:]+)" | ForEach-Object { NormalizeCert $_.Matches[0].Groups[1].Value } | Select-Object -Unique)
 }
 
 function Get-LocalApk([string]$url) {

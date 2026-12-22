@@ -1,6 +1,13 @@
 package com.v2ray.ang.colitu.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.IntrinsicSize
+import com.v2ray.ang.colitu.design.colituGlow
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -152,8 +159,17 @@ fun HomeTab(
     // Small phones get a smaller button so the whole page still fits.
     val powerSize = if (LocalConfiguration.current.screenHeightDp < 700) 240.dp else 280.dp
 
+    // A paid plan needs no card on Home: a small badge at the top opens the plan.
+    // Free, expired and missing plans keep the card (it carries the upgrade), and so
+    // does a plan with a traffic limit (the card is where the used amount shows).
+    val planCard = !(c.planActive && !isFreePlan(c.user)) || (c.user?.trafficLimitBytes ?: 0L) > 0L
+
     ShellScroll {
-        Spacer(Modifier.height(4.dp))
+        if (planCard) {
+            Spacer(Modifier.height(4.dp))
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { PlanBadge(c, onOpenPlan) }
+        }
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             ColituPowerButton(
                 state = when {
@@ -211,16 +227,8 @@ fun HomeTab(
             )
         }
         ColituNoticeSlot()
-        if (advanced) {
-            Spacer(Modifier.height(16.dp))
-            Row {
-                StatTile(ColituIcons.ArrowUp, loc["home.upload"], loc.speed(if (on) c.uploadBps else 0.0), on, Modifier.weight(1f).reveal(0))
-                Spacer(Modifier.width(12.dp))
-                StatTile(ColituIcons.ArrowDown, loc["home.download"], loc.speed(if (on) c.downloadBps else 0.0), on, Modifier.weight(1f).reveal(60))
-            }
-        } else {
-            Spacer(Modifier.height(4.dp))
-        }
+        SpeedLine(c)
+        Spacer(Modifier.height(4.dp))
         c.error?.let {
             Spacer(Modifier.height(12.dp))
             ColituNotice(it)
@@ -235,14 +243,15 @@ fun HomeTab(
             ColituNotice(loc["home.offline"], error = false)
         }
         Spacer(Modifier.height(12.dp))
-        LocationCard(c, onChangeLocation, Modifier.reveal(120))
-        QuickPicks(c, Modifier.reveal(140))
-        Spacer(Modifier.height(12.dp))
-        PlanRow(c, onOpenPlan, Modifier.reveal(160))
+        LocationCard(c, onChangeLocation, Modifier.reveal(120), quickPicks = true)
+        if (planCard) {
+            Spacer(Modifier.height(12.dp))
+            PlanRow(c, onOpenPlan, Modifier.reveal(160))
+        }
         Spacer(Modifier.height(12.dp))
         QuickSettingsCard(c, onOpenSplit, Modifier.reveal(170))
         Spacer(Modifier.height(12.dp))
-        PassportCard(onOpenPassport, c.planActive, Modifier.reveal(180))
+        if (com.v2ray.ang.colitu.data.ColituPassport.enabled) PassportCard(onOpenPassport, c.planActive, Modifier.reveal(180), onClose = { leavePassport() })
         InviteCard(c, onOpenReferral)
         if (!advanced) {
             Spacer(Modifier.height(10.dp))
@@ -274,55 +283,116 @@ private fun InviteCard(c: ColituController, onOpenReferral: () -> Unit) {
     Spacer(Modifier.height(12.dp))
     ColituPanel(
         Modifier.reveal(200),
-        padding = PaddingValues(start = 14.dp, top = 10.dp, end = 6.dp, bottom = 12.dp),
+        padding = PaddingValues(start = 14.dp, top = 10.dp, end = 4.dp, bottom = 10.dp),
         radius = ColituRadius.md,
         onClick = onOpenReferral,
     ) {
-        Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ColituRoundIcon(ColituIcons.Gift, size = 36.dp, accent = true)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    CText(loc["referral.title"], ColituText.label, maxLines = 2)
-                    Spacer(Modifier.height(2.dp))
-                    CText(inviteRewardText(data), ColituText.small, maxLines = 2)
-                }
-                Box(
-                    Modifier.size(36.dp).clip(CircleShape).pressable({
-                        ColituInviteCard.dismiss()
-                        dismissed = true
-                    }),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ColituIcon(ColituIcons.XMark, ColituColors.dim, 16.dp, description = loc["referral.close"])
-                }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            QuietIcon(ColituIcons.Gift, 36.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                CText(loc["referral.title"], ColituText.label, maxLines = 2)
+                Spacer(Modifier.height(2.dp))
+                CText(inviteRewardText(data), ColituText.small, maxLines = 2)
             }
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth().padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                InviteChip(loc["referral.telegram"], Modifier.weight(1f)) { shareViaTelegram(context, data) }
-                InviteChip(loc["referral.whatsapp"], Modifier.weight(1f)) { shareViaWhatsApp(context, data) }
-                InviteChip(loc["referral.share"], Modifier.weight(1f)) { shareReferralSystem(context, data) }
+            Spacer(Modifier.width(8.dp))
+            // One share button: the system sheet lists Telegram, WhatsApp and the rest.
+            Box(
+                Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .pressable({ shareReferralSystem(context, data) }, focusRadius = 22.dp)
+                    .background(ColituColors.surface2)
+                    .border(1.dp, ColituColors.lineStrong, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                ColituIcon(ColituIcons.Send, ColituColors.lilac, 18.dp, description = loc["referral.share"])
+            }
+            Box(
+                Modifier.size(40.dp).clip(CircleShape).pressable({
+                    ColituInviteCard.dismiss()
+                    dismissed = true
+                }),
+                contentAlignment = Alignment.Center,
+            ) {
+                ColituIcon(ColituIcons.XMark, ColituColors.dim, 16.dp, description = loc["referral.close"])
             }
         }
     }
 }
 
-/** Small pill for the invite card; the regular button's padding is too wide for three in a row. */
+/** Quiet round icon for secondary cards: grey well, muted glyph (the lavender disc is for primary items). */
 @Composable
-private fun InviteChip(label: String, modifier: Modifier, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(50)
+private fun QuietIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, size: androidx.compose.ui.unit.Dp) {
     Box(
-        modifier
-            .semantics { contentDescription = label }
-            .pressable(onClick)
-            .height(38.dp)
-            .clip(shape)
+        Modifier
+            .size(size)
+            .clip(CircleShape)
             .background(ColituColors.surface2)
-            .border(1.dp, ColituColors.lineStrong, shape)
-            .padding(horizontal = 6.dp),
+            .border(1.dp, ColituColors.line, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        CText(label, ColituText.label, size = 13.5.sp, maxLines = 1, align = TextAlign.Center)
+        ColituIcon(icon, ColituColors.muted, size * 0.46f)
+    }
+}
+
+/** Small "★ Special" pill at the top of Home for a paid plan; opens plan management. */
+@Composable
+private fun PlanBadge(c: ColituController, onOpenPlan: () -> Unit) {
+    val loc = ColituLoc
+    val name = planNameOf(c.user, c.subscription)
+    val short = name.removePrefix("Colitu").trim().ifEmpty { name }
+    val shape = RoundedCornerShape(50)
+    Row(
+        Modifier
+            .semantics { contentDescription = "$name. ${loc["plan.manage"]}" }
+            .pressable(onOpenPlan, focusRadius = 18.dp)
+            .heightIn(min = 34.dp)
+            .clip(shape)
+            .background(Color(0x1A9F8CFF))
+            .border(1.dp, Color(0x4D9F8CFF), shape)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(Modifier.clearAndSetSemantics {}, verticalAlignment = Alignment.CenterVertically) {
+            ColituIcon(ColituIcons.Star, ColituColors.lilac, 13.dp)
+            Spacer(Modifier.width(6.dp))
+            CText(short, ColituText.label, color = ColituColors.text, size = 13.sp, weight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
+/**
+ * Live speed while connected: one thin line "↑ 12 KB/s · ↓ 340 KB/s" that
+ * fades in on connect and away on disconnect (no tiles while nothing moves).
+ */
+@Composable
+private fun SpeedLine(c: ColituController) {
+    val loc = ColituLoc
+    AnimatedVisibility(
+        visible = c.connected,
+        enter = fadeIn(tween(320)) + expandVertically(tween(320)),
+        exit = fadeOut(tween(200)) + shrinkVertically(tween(200)),
+    ) {
+        val up = loc.speed(c.uploadBps)
+        val down = loc.speed(c.downloadBps)
+        val style = ColituText.small.copy(fontSize = 13.sp, fontFeatureSettings = "tnum")
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp)
+                .clearAndSetSemantics { contentDescription = "${loc["home.upload"]} $up, ${loc["home.download"]} $down" },
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ColituIcon(ColituIcons.ArrowUp, ColituColors.muted, 12.dp)
+            Spacer(Modifier.width(4.dp))
+            CText(up, style, color = ColituColors.text, maxLines = 1)
+            CText("  ·  ", style, color = ColituColors.dim, maxLines = 1)
+            ColituIcon(ColituIcons.ArrowDown, ColituColors.muted, 12.dp)
+            Spacer(Modifier.width(4.dp))
+            CText(down, style, color = ColituColors.text, maxLines = 1)
+        }
     }
 }
 
@@ -398,25 +468,51 @@ private fun StatTile(icon: androidx.compose.ui.graphics.vector.ImageVector, labe
 }
 
 /**
- * The server card: one tap target that opens Locations (chevron on the right).
- * A screen reader hears "Server: Fastest, Finland. Tap to change."
+ * The server card: the top part is one tap target that opens Locations; under
+ * a hairline the quick city pills (favourites, then recent). A screen reader
+ * hears "Server: Fastest, Finland. Tap to change." for the top part.
  */
 @Composable
-private fun LocationCard(c: ColituController, onChange: () -> Unit, modifier: Modifier) {
-    val loc = ColituLoc
+private fun LocationCard(c: ColituController, onChange: () -> Unit, modifier: Modifier, quickPicks: Boolean = false) {
     // Connected over ColituGecko: no server, the panel's anchors pick the exit.
-    if (c.connected && c.transport == com.v2ray.ang.colitu.data.ColituGeckoRules.PROTOCOL) {
-        GeckoLocationCard(c, onChange, modifier)
-        return
+    val gecko = c.connected && c.transport == com.v2ray.ang.colitu.data.ColituGeckoRules.PROTOCOL
+    ColituPanel(modifier, padding = PaddingValues(0.dp), radius = ColituRadius.md) {
+        Column {
+            if (gecko) GeckoServerHeader(c, onChange) else ServerHeader(c, onChange)
+            if (quickPicks) QuickPicks(c)
+        }
     }
+}
+
+/** Ping colour: green, amber, red; null without a measurement. */
+internal fun pingColor(ms: Int?): Color? = when {
+    ms == null -> null
+    ms < 60 -> ColituColors.success
+    ms < 150 -> ColituColors.warning
+    else -> ColituColors.danger
+}
+
+@Composable
+private fun ServerHeader(c: ColituController, onChange: () -> Unit) {
+    val loc = ColituLoc
     val server = if (c.connected) c.connectedServer ?: c.effectiveServer else c.effectiveServer
     val auto = c.connectsAutomatically
-    val title = if (auto) loc["home.fastest"] else c.titleOf(server)
-    val subtitle = if (auto) {
-        if (server == null) loc["home.autoPicked"] else "${loc["home.autoPicked"]} · ${c.titleOf(server)}"
-    } else {
-        server?.let { c.subtitleOf(it) }.orEmpty()
+    val title = when {
+        auto -> loc["home.fastest"]
+        server?.route != null -> routeName(server)
+        else -> c.titleOf(server)
     }
+    // "● Finland · 28 ms": where the tunnel goes and how good the path is.
+    val place = when {
+        server == null -> loc["home.autoPicked"]
+        auto -> c.titleOf(server)
+        server.route != null -> loc["multihop.ping.short"]
+        else -> ColituServerNames.city(server.city)
+    }
+    val ms = server?.let { c.pingOf(it) }
+    val status = listOfNotNull(place.takeIf { it.isNotBlank() }, ms?.let { "$it ${ColituLoc["unit.ms"]}" }).joinToString(" · ")
+        .ifEmpty { c.titleOf(server) }
+    val dot = pingColor(ms) ?: if (c.connected) ColituColors.success else ColituColors.dim
     val spoken = if (auto) {
         listOfNotNull(loc["home.fastestShort"], server?.let { c.titleOf(it) }).joinToString(", ")
     } else {
@@ -424,12 +520,12 @@ private fun LocationCard(c: ColituController, onChange: () -> Unit, modifier: Mo
             .joinToString(", ")
     }
     val description = loc.format("home.serverCard", "server" to spoken)
-    ColituPanel(
-        // The card is one button; its own texts are folded into the description.
-        modifier.semantics { contentDescription = description },
-        padding = PaddingValues(start = 14.dp, top = 14.dp, end = 10.dp, bottom = 14.dp),
-        radius = ColituRadius.md,
-        onClick = onChange,
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = description }
+            .pressable(onChange, 0.98f, focusRadius = ColituRadius.md)
+            .padding(start = 14.dp, top = 14.dp, end = 14.dp, bottom = 14.dp),
     ) {
         Column(Modifier.clearAndSetSemantics {}) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -439,33 +535,26 @@ private fun LocationCard(c: ColituController, onChange: () -> Unit, modifier: Mo
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     CText(title, ColituText.label, maxLines = 2)
-                    Spacer(Modifier.height(2.dp))
-                    CText(subtitle, ColituText.small, maxLines = 2)
+                    Spacer(Modifier.height(3.dp))
+                    StatusDotLine(dot, status)
                 }
-                Spacer(Modifier.width(8.dp))
-                ColituIcon(
-                    if (c.connected) ColituIcons.CheckCircle else ColituIcons.Info,
-                    if (c.connected) ColituColors.success else ColituColors.muted,
-                    18.dp,
-                )
-                Spacer(Modifier.width(6.dp))
-                ColituIcon(ColituIcons.ChevronRight, ColituColors.muted, 16.dp)
             }
             ConnectionPathLines(c)
         }
     }
 }
 
-/** The server card while ColituGecko carries the connection: the animated word and "automatic exit". */
+/** The server card's top while ColituGecko carries the connection: the animated word and "automatic exit". */
 @Composable
-private fun GeckoLocationCard(c: ColituController, onChange: () -> Unit, modifier: Modifier) {
+private fun GeckoServerHeader(c: ColituController, onChange: () -> Unit) {
     val loc = ColituLoc
     val description = loc.format("home.serverCard", "server" to "${loc["transport.gecko"]}, ${loc["gecko.autoExit"]}")
-    ColituPanel(
-        modifier.semantics { contentDescription = description },
-        padding = PaddingValues(start = 14.dp, top = 14.dp, end = 10.dp, bottom = 14.dp),
-        radius = ColituRadius.md,
-        onClick = onChange,
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = description }
+            .pressable(onChange, 0.98f, focusRadius = ColituRadius.md)
+            .padding(14.dp),
     ) {
         Column(Modifier.clearAndSetSemantics {}) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -473,72 +562,86 @@ private fun GeckoLocationCard(c: ColituController, onChange: () -> Unit, modifie
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     com.v2ray.ang.colitu.design.ColituGeckoLabel(ColituText.label, showDot = true)
-                    Spacer(Modifier.height(2.dp))
-                    CText(loc["gecko.autoExit"], ColituText.small, maxLines = 1)
+                    Spacer(Modifier.height(3.dp))
+                    StatusDotLine(ColituColors.success, loc["gecko.autoExit"])
                 }
-                Spacer(Modifier.width(8.dp))
-                ColituIcon(ColituIcons.CheckCircle, ColituColors.success, 18.dp)
-                Spacer(Modifier.width(6.dp))
-                ColituIcon(ColituIcons.ChevronRight, ColituColors.muted, 16.dp)
             }
             ConnectionPathLines(c)
         }
     }
 }
 
+/** A small coloured dot and one muted line. */
+@Composable
+private fun StatusDotLine(dot: Color, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(7.dp).clip(CircleShape).background(dot))
+        Spacer(Modifier.width(7.dp))
+        CText(text, ColituText.small.copy(fontFeatureSettings = "tnum"), maxLines = 1)
+    }
+}
+
 /**
- * Up to three shortcuts under the server card: favourites first, then the
- * servers used last (this device only). One tap does what tapping the server
- * in Locations does. Nothing is shown while both lists are empty.
+ * Up to three shortcuts inside the server card, under a hairline: favourites
+ * first, then the servers used last (this device only), as small pills that
+ * scroll sideways. One tap does what tapping the server in Locations does.
+ * Nothing is shown while both lists are empty.
  */
 @Composable
-private fun QuickPicks(c: ColituController, modifier: Modifier) {
+private fun QuickPicks(c: ColituController) {
     val lists = quickListsOf(c)
     val picks = ColituQuickServers.picks(lists.favorites, lists.recent)
     if (picks.isEmpty()) return
-    Spacer(Modifier.height(10.dp))
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Box(Modifier.padding(horizontal = 14.dp).fillMaxWidth().height(1.dp).background(ColituColors.line))
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         picks.forEach { server ->
-            androidx.compose.runtime.key(server.id) { QuickPick(c, server, Modifier.weight(1f, fill = false)) }
+            androidx.compose.runtime.key(server.id) { QuickPick(c, server) }
         }
     }
 }
 
 @Composable
-private fun QuickPick(c: ColituController, server: ColituServer, modifier: Modifier) {
+private fun QuickPick(c: ColituController, server: ColituServer) {
     val loc = ColituLoc
     val shape = RoundedCornerShape(50)
     val chosen = c.isNormalSelection(server.id)
     val city = ColituServerNames.city(server.city)
     val label = when {
-        server.route != null -> c.titleOf(server)
+        server.route != null -> routeName(server)
         city.isNotBlank() -> city
         else -> c.titleOf(server)
     }
-    val full = if (server.route == null && city.isNotBlank() && city != c.titleOf(server)) "${c.titleOf(server)}, $city" else c.titleOf(server)
+    val full = if (server.route == null && city.isNotBlank() && city != c.titleOf(server)) "${c.titleOf(server)}, $city" else label
     Row(
-        modifier
+        Modifier
             .semantics {
                 contentDescription = loc.format("quick.pick", "server" to full)
                 selected = chosen
             }
-            .pressable({ c.selectServer(server) })
-            .heightIn(min = 48.dp)
+            .pressable({ c.selectServer(server) }, focusRadius = 18.dp)
+            .heightIn(min = 36.dp)
             .clip(shape)
-            .background(ColituColors.surface2)
-            .border(if (chosen) 1.5.dp else 1.dp, if (chosen) ColituColors.violet else ColituColors.lineStrong, shape)
-            .padding(start = 8.dp, top = 6.dp, end = 14.dp, bottom = 6.dp),
+            .background(if (chosen) Color(0x1F9F8CFF) else ColituColors.surface2)
+            .border(1.dp, if (chosen) ColituColors.violet else ColituColors.line, shape)
+            .padding(start = 6.dp, top = 5.dp, end = 12.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ColituFlag(server.route?.exit?.country ?: server.countryCode, 24.dp)
-        Spacer(Modifier.width(8.dp))
-        CText(label, ColituText.label, size = 13.5.sp, maxLines = 2)
+        ColituFlag(server.route?.exit?.country ?: server.countryCode, 20.dp)
+        Spacer(Modifier.width(7.dp))
+        CText(label, ColituText.label, size = 13.sp, maxLines = 1)
     }
 }
 
 /**
- * Kill switch, split tunneling and always-on protection one tap from home.
- * Each row calls the same handler as its row on the Account tab.
+ * Kill switch, split tunneling and always-on protection one tap from home: a
+ * row of three mini tiles (lavender glow when on, dim when off). Each tile
+ * calls the same handler as its row on the Account tab.
  */
 @Composable
 private fun QuickSettingsCard(c: ColituController, onOpenSplit: () -> Unit, modifier: Modifier) {
@@ -547,47 +650,64 @@ private fun QuickSettingsCard(c: ColituController, onOpenSplit: () -> Unit, modi
     val lockdown = rememberLockdownState()
     ColituPanel(
         modifier,
-        padding = PaddingValues(start = 14.dp, top = 12.dp, end = 8.dp, bottom = 6.dp),
+        padding = PaddingValues(start = 12.dp, top = 12.dp, end = 12.dp, bottom = 12.dp),
         radius = ColituRadius.md,
     ) {
         Column {
             CText(
                 loc["home.quickSettings"],
                 ColituText.small,
-                Modifier.padding(bottom = 2.dp).semantics { heading() },
+                Modifier.padding(start = 4.dp, bottom = 10.dp).semantics { heading() },
                 weight = FontWeight.SemiBold,
-                maxLines = 2,
+                maxLines = 1,
             )
-            QuickSettingRow(ColituIcons.XOctagon, loc["kill.title"], lockdown?.let { it.alwaysOn && it.lockdown }) { openVpnSettings(context) }
-            QuickSettingRow(ColituIcons.Antenna, loc["split.title"], c.splitTunnel.active, onOpenSplit)
-            QuickSettingRow(ColituIcons.ShieldHalf, loc["settings.alwaysOn"], lockdown?.alwaysOn) { openVpnSettings(context) }
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickSettingTile(ColituIcons.XOctagon, loc["kill.title"], lockdown?.let { it.alwaysOn && it.lockdown }, Modifier.weight(1f).fillMaxHeight()) { openVpnSettings(context) }
+                QuickSettingTile(ColituIcons.Antenna, loc["home.qs.split"], c.splitTunnel.active, Modifier.weight(1f).fillMaxHeight(), onOpenSplit)
+                QuickSettingTile(ColituIcons.ShieldHalf, loc["settings.alwaysOn"], lockdown?.alwaysOn, Modifier.weight(1f).fillMaxHeight()) { openVpnSettings(context) }
+            }
         }
     }
 }
 
-/** One quick setting: icon, name, an ON/OFF badge when the state is known, and a chevron. */
+/** One mini tile: icon over a short name; [on] null means the state is not known (shown dim, no state read out). */
 @Composable
-private fun QuickSettingRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, on: Boolean?, onClick: () -> Unit) {
+private fun QuickSettingTile(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, on: Boolean?, modifier: Modifier, onClick: () -> Unit) {
     val loc = ColituLoc
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .pressable(onClick, 0.98f, focusRadius = 12.dp)
-            .heightIn(min = 48.dp)
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val active = on == true
+    val shape = RoundedCornerShape(16.dp)
+    val bg by animateColorAsState(if (active) Color(0x269F8CFF) else ColituColors.surface2, tween(220), label = "qsBg")
+    val edge by animateColorAsState(if (active) Color(0x809F8CFF) else ColituColors.line, tween(220), label = "qsEdge")
+    val spoken = if (on == null) title else "$title, ${loc[if (on) "kill.badgeOn" else "kill.badgeOff"]}"
+    Column(
+        modifier
+            .semantics { contentDescription = spoken }
+            .pressable(onClick, 0.96f, focusRadius = 16.dp)
+            .colituGlow(if (active) Color(0x4D9F8CFF) else Color.Transparent, 16.dp, shape, offsetY = 4.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, edge, shape)
+            .padding(horizontal = 6.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        ColituIcon(icon, ColituColors.lilac, 18.dp)
-        Spacer(Modifier.width(12.dp))
-        CText(title, ColituText.label, Modifier.weight(1f), size = 14.5.sp, maxLines = 2)
-        if (on != null) {
-            Spacer(Modifier.width(8.dp))
-            ColituBadge(loc[if (on) "kill.badgeOn" else "kill.badgeOff"], if (on) BadgeTone.Accent else BadgeTone.Neutral)
+        Column(Modifier.clearAndSetSemantics {}, horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                Modifier.size(34.dp).clip(CircleShape).background(if (active) Color(0x339F8CFF) else ColituColors.glass10),
+                contentAlignment = Alignment.Center,
+            ) {
+                ColituIcon(icon, if (active) ColituColors.lilac else ColituColors.dim, 18.dp)
+            }
+            Spacer(Modifier.height(8.dp))
+            CText(
+                title,
+                ColituText.small,
+                color = if (active) ColituColors.text else ColituColors.muted,
+                size = 12.5.sp,
+                weight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                align = TextAlign.Center,
+                maxLines = 2,
+            )
         }
-        Spacer(Modifier.width(8.dp))
-        ColituIcon(ColituIcons.ChevronRight, ColituColors.muted, 16.dp)
-        Spacer(Modifier.width(6.dp))
     }
 }
 
@@ -611,7 +731,7 @@ private fun ConnectionPathLines(c: ColituController) {
             ColituFlag(route.exit.country, 22.dp)
             Spacer(Modifier.width(10.dp))
             CText(
-                loc.format("multihop.home", "entry" to (route.entry.country ?: ColituServerNames.displayName(route.entry.label)), "exit" to (route.exit.country ?: ColituServerNames.displayName(route.exit.label))),
+                loc.format("multihop.home", "entry" to routeEndName(route.entry), "exit" to routeEndName(route.exit)),
                 ColituText.small,
                 Modifier.weight(1f),
                 color = ColituColors.text,
@@ -717,7 +837,7 @@ private fun PlanRow(c: ColituController, onOpenPlan: () -> Unit, modifier: Modif
     ColituPanel(modifier, padding = PaddingValues(start = 14.dp, top = 12.dp, end = 12.dp, bottom = 12.dp), radius = ColituRadius.md, onClick = onOpenPlan) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                ColituRoundIcon(ColituIcons.Star, size = 40.dp, accent = active)
+                QuietIcon(ColituIcons.Star, 40.dp)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

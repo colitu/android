@@ -46,8 +46,8 @@ android {
         applicationId = "com.colitulu"
         minSdk = 24
         targetSdk = 36
-        versionCode = 32700
-        versionName = "3.2.7"
+        versionCode = 32800
+        versionName = "3.2.8" + (if (providers.gradleProperty("colituScreenshotTest").orNull == "true") "-shots" else "")
         multiDexEnabled = true
 
         val abiFilterList = (properties["ABI_FILTERS"] as? String)?.split(';')
@@ -85,6 +85,8 @@ android {
         // silently (F-Droid's Tracking anti-feature covers reporting that is on by default).
         buildConfigField("boolean", "COLITU_OPT_IN_REPORTING", "false")
         // -PcolituRecoveryTest=true: test build for the recovery set (API blackholed, regular cache ignored). Never in a shipped build.
+        // -PcolituScreenshotTest=true: test build without FLAG_SECURE so design checks can take screenshots. Never in a shipped build.
+        buildConfigField("boolean", "COLITU_SCREENSHOT_TEST", (providers.gradleProperty("colituScreenshotTest").orNull == "true").toString())
         buildConfigField("boolean", "COLITU_RECOVERY_TEST", (providers.gradleProperty("colituRecoveryTest").orNull == "true").toString())
         // -PcolituXmuxTest="maxConnections=1;maxConcurrency=16-32": test build that applies this XHTTP xmux to every XHTTP profile without a panel setting. Never in a shipped build.
         buildConfigField("String", "COLITU_XMUX_TEST", "\"" + (providers.gradleProperty("colituXmuxTest").orNull ?: "").replace("\"", "") + "\"")

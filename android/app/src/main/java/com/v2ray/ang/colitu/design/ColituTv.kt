@@ -78,6 +78,31 @@ fun Modifier.focusRing(interaction: InteractionSource, radius: Dp = 22.dp): Modi
 }
 
 /**
+ * Focus mark for a row inside a clipped card, where the ring of [focusRing]
+ * would be cut off: a soft fill and the same ring drawn inside the row.
+ */
+@Composable
+fun Modifier.rowFocus(interaction: InteractionSource): Modifier {
+    val focused by interaction.collectIsFocusedAsState()
+    val alpha by animateFloatAsState(if (focused) 1f else 0f, tween(140), label = "rowFocus")
+    return drawWithContent {
+        if (alpha > 0.01f) drawRect(Color.White.copy(alpha = 0.08f * alpha))
+        drawContent()
+        if (alpha > 0.01f) {
+            val inset = 4.dp.toPx()
+            val r = 14.dp.toPx()
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.95f * alpha),
+                topLeft = Offset(inset, inset),
+                size = Size(size.width - inset * 2, size.height - inset * 2),
+                cornerRadius = CornerRadius(r, r),
+                style = Stroke(2.5.dp.toPx()),
+            )
+        }
+    }
+}
+
+/**
  * A text field keeps the D-pad's up/down for its cursor, which traps the
  * remote in it on a TV. There up and down leave the field instead.
  */

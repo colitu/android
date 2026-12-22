@@ -46,9 +46,15 @@ object ColituPassportNotifier {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watcher: Job? = null
 
+    /** Removes a reward notification still in the shade (the user left the Passport). */
+    fun cancelShown(context: Context) {
+        runCatching { (context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager).cancel(NOTIFICATION_ID) }
+    }
+
     /** Called by the VPN process when the tunnel is up; the loop ends by itself when it goes down. */
     @Synchronized
     fun startTunnelWatcher() {
+        // Runs with the Passport off too (each round checks the switch), so turning it on needs no reconnect.
         if (watcher?.isActive == true) return
         watcher = scope.launch {
             delay(POLL_MS)
@@ -60,7 +66,7 @@ object ColituPassportNotifier {
     }
 
     private suspend fun checkInBackground() {
-        if (!ColituTokenManager.isLoggedIn()) return
+        if (!ColituPassport.enabledNow() || !ColituTokenManager.isLoggedIn()) return
         val answer = (ColituApiClient.getPassive(PassportSync.PATH) as? ColituApiClient.ApiResult.Success)?.data ?: return
         val state = PassportJson.parseState(answer) ?: return
         val cache = ColituPassport.cache
@@ -74,7 +80,7 @@ object ColituPassportNotifier {
     }
 
     fun post(context: Context, events: List<StampEvent>) {
-        if (!ColituPassport.notify) return
+        if (!ColituPassport.notify || !ColituPassport.enabledNow()) return
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return

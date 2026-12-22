@@ -46,6 +46,7 @@ class ColituMainActivity : AppCompatActivity() {
         android.util.Log.i("Colitu", "performance tier ${ColituPerformance.tier}: ${ColituPerformance.reason}, tv=${ColituTv.isTv}")
         if (savedInstanceState == null) handleInviteLink(intent)
         if (savedInstanceState == null) handlePassportTap(intent)
+        if (savedInstanceState == null) handleBrowserSignIn(intent)
         window.setBackgroundDrawableResource(android.R.color.black)
         setContent { ColituApp(controller) }
 
@@ -65,6 +66,7 @@ class ColituMainActivity : AppCompatActivity() {
         setIntent(intent)
         handleInviteLink(intent)
         handlePassportTap(intent)
+        handleBrowserSignIn(intent)
     }
 
     /**
@@ -76,6 +78,16 @@ class ColituMainActivity : AppCompatActivity() {
         if (intent?.getBooleanExtra(com.v2ray.ang.colitu.app.ColituPassportNotifier.EXTRA_OPEN_PASSPORT, false) == true) {
             com.v2ray.ang.colitu.data.ColituPassport.openRequested = true
         }
+    }
+
+    /** colitu://signin?code=…&state=…: the browser sign-in came back; exchange the code. */
+    private fun handleBrowserSignIn(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme != "colitu" || uri.host != "signin") return
+        // The code is single use: drop it from the intent so a recreation cannot replay it.
+        intent.data = null
+        com.v2ray.ang.colitu.repository.ColituAuthRepository.completeBrowserSignIn(uri)
     }
 
     private fun handleInviteLink(intent: Intent?) {

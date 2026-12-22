@@ -458,6 +458,17 @@ object ColituIcons {
         }
     }
 
+    /** Freeze (Passport off): three crossing lines with small arrowheads. */
+    val Snowflake = icon("snowflake") {
+        stroke {
+            moveTo(12f, 3f); lineTo(12f, 21f)
+            moveTo(4.2f, 7.5f); lineTo(19.8f, 16.5f)
+            moveTo(4.2f, 16.5f); lineTo(19.8f, 7.5f)
+            moveTo(9.5f, 4.5f); lineTo(12f, 7f); lineTo(14.5f, 4.5f)
+            moveTo(9.5f, 19.5f); lineTo(12f, 17f); lineTo(14.5f, 19.5f)
+        }
+    }
+
     val Mail = icon("mail") {
         stroke {
             moveTo(4.5f, 5.5f)

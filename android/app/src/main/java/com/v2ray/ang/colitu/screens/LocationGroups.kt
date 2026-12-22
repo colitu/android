@@ -63,3 +63,22 @@ internal fun recommendedFirst(servers: List<ColituServer>): List<ColituServer> =
 /** The lowest ping among the group's servers that are online; null when none was measured. */
 internal fun bestPing(servers: List<ColituServer>, pingOf: (ColituServer) -> Int?): Int? =
     servers.filter { it.isAvailable }.mapNotNull(pingOf).minOrNull()
+
+/**
+ * One end of a multihop route in the app language: the country from its code ("Россия"),
+ * else the country found in the panel's label without its number ("Rusya 6" → "Россия"),
+ * else the label as a display name. Never a raw code or the panel's Turkish name.
+ */
+internal fun routeEndName(end: com.v2ray.ang.colitu.data.ColituRouteEndpoint): String {
+    val loc = com.v2ray.ang.colitu.l10n.ColituLoc
+    end.country?.takeIf { loc.hasCountry(it) }?.let { return loc.countryName(it) }
+    val bare = end.label.trim().replace(Regex("\\s*\\d+$"), "")
+    loc.countryCodeForName(bare)?.let { return loc.countryName(it) }
+    return com.v2ray.ang.colitu.l10n.ColituServerNames.displayName(end.label)
+}
+
+/** A multihop route as "Россия → Швейцария" (see [routeEndName]); the panel's name when it has no ends. */
+internal fun routeName(route: ColituServer): String {
+    val ends = route.route ?: return com.v2ray.ang.colitu.l10n.ColituServerNames.route(route.displayName)
+    return "${routeEndName(ends.entry)} → ${routeEndName(ends.exit)}"
+}

@@ -1,5 +1,9 @@
 package com.v2ray.ang.colitu.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.alpha
+import com.v2ray.ang.colitu.design.ColituFlag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -21,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,7 +49,9 @@ import com.v2ray.ang.colitu.data.ColituUpsell
 import com.v2ray.ang.colitu.design.CText
 import com.v2ray.ang.colitu.design.ColituBackdrop
 import com.v2ray.ang.colitu.design.ColituButton
+import com.v2ray.ang.colitu.design.ColituButtonKind
 import com.v2ray.ang.colitu.design.ColituCheck
+import com.v2ray.ang.colitu.design.ColituDivider
 import com.v2ray.ang.colitu.design.ColituColors
 import com.v2ray.ang.colitu.design.ColituField
 import com.v2ray.ang.colitu.design.ColituIcon
@@ -53,6 +61,8 @@ import com.v2ray.ang.colitu.design.ColituNotice
 import com.v2ray.ang.colitu.design.ColituPanel
 import com.v2ray.ang.colitu.design.ColituParticles
 import com.v2ray.ang.colitu.design.ColituPill
+import com.v2ray.ang.colitu.design.ColituProvider
+import com.v2ray.ang.colitu.design.ColituProviderButton
 import com.v2ray.ang.colitu.design.ColituSegment
 import com.v2ray.ang.colitu.design.ColituText
 import com.v2ray.ang.colitu.design.ColituTv
@@ -67,6 +77,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class AuthMode { Login, Register }
+
+/** Sign-in step, as on colitu.com/login: choose a method, then e-mail + password or an e-mailed code. */
+private enum class SignInMethod { Choose, Password, Code }
 
 /** Input caps: RFC 5321 address length; passwords far above any real one. */
 internal const val MAX_EMAIL_LENGTH = 254
@@ -103,6 +116,13 @@ fun AuthScreen(initialMessage: String?, register: Boolean, onSignedIn: () -> Uni
     // "Forgot password" replaces the form; a TV starts with the QR sign-in.
     var forgot by rememberSaveable { mutableStateOf(false) }
     var usePassword by rememberSaveable { mutableStateOf(register) }
+    var method by rememberSaveable { mutableStateOf(SignInMethod.Choose) }
+    // E-mailed code sign-in: the code field shows once a code was sent.
+    var codeSent by rememberSaveable { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
+    // The address the code went to; the e-mail field may change afterwards.
+    var codeEmail by rememberSaveable { mutableStateOf("") }
+    var codeError by rememberSaveable { mutableStateOf<String?>(null) }
     // Optional invite code: collapsed behind a link unless an invite link brought one.
     var inviteCode by rememberSaveable { mutableStateOf(ColituInvite.pending.orEmpty()) }
     var inviteOpen by rememberSaveable { mutableStateOf(ColituInvite.pending != null) }
@@ -115,11 +135,32 @@ fun AuthScreen(initialMessage: String?, register: Boolean, onSignedIn: () -> Uni
             mode = AuthMode.Register
         }
     }
+    // Browser sign-in (Google / Telegram): waiting flag survives screen changes; the activity posts the outcome.
+    val webOpen by ColituAuthRepository.browserSignInWaiting.collectAsState()
+    val webFinishing by ColituAuthRepository.browserSignInFinishing.collectAsState()
+    val webWaiting = webOpen || webFinishing
+    LaunchedEffect(Unit) {
+        // The process may have died while the browser was in front: resume the wait if still valid.
+        if (ColituAuthRepository.hasPendingBrowserSignIn()) ColituAuthRepository.browserSignInWaiting.value = true
+        else ColituAuthRepository.browserSignInWaiting.value = false
+        ColituAuthRepository.browserSignInResult.collect { result ->
+            if (result == null) return@collect
+            ColituAuthRepository.browserSignInResult.value = null
+            result.fold(
+                onSuccess = { onSignedIn() },
+                onFailure = {
+                    if (it.message == ColituAuthRepository.EMAIL_NOT_VERIFIED) onVerify()
+                    else if (it.message == ColituAuthRepository.MFA_REQUIRED && ColituAuthRepository.pendingMfa != null) onMfa()
+                    else message = colituErrorMessage(it.message, signingIn = true)
+                },
+            )
+        }
+    }
     val isRegister = mode == AuthMode.Register
     val title = when {
         forgot -> loc["reset.title"]
         isRegister -> loc["auth.registerTitle"]
-        else -> loc["auth.loginTitle"]
+        else -> loc["auth.login"]
     }
     val subtitle = when {
         forgot -> loc["reset.heroSub"]
@@ -146,7 +187,7 @@ fun AuthScreen(initialMessage: String?, register: Boolean, onSignedIn: () -> Uni
     }
 
     fun submit() {
-        if (loading || !validate()) return
+        if (loading || webFinishing || !validate()) return
         focus.clearFocus()
         loading = true
         message = null
@@ -174,6 +215,73 @@ fun AuthScreen(initialMessage: String?, register: Boolean, onSignedIn: () -> Uni
         }
     }
 
+    fun startWeb(provider: String) {
+        if (loading) return
+        message = null
+        ColituAuthRepository.startBrowserSignIn(provider, inviteCode)?.let { openUrl(context, it) }
+    }
+
+    fun handle(result: Result<*>) {
+        result.fold(
+            onSuccess = { onSignedIn() },
+            onFailure = {
+                if (it.message == ColituAuthRepository.EMAIL_NOT_VERIFIED) onVerify()
+                else if (it.message == ColituAuthRepository.MFA_REQUIRED && ColituAuthRepository.pendingMfa != null) onMfa()
+                else message = colituErrorMessage(it.message, signingIn = true)
+            },
+        )
+    }
+
+    fun sendCode() {
+        if (loading || webFinishing) return
+        emailError = if (emailPattern.matches(email.trim())) null else loc["auth.err.email"]
+        if (emailError != null) return
+        focus.clearFocus()
+        loading = true
+        message = null
+        val address = email.trim()
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { safeCall { ColituAuthRepository.requestSignInCode(address) } }
+            loading = false
+            result.fold(
+                onSuccess = { codeEmail = address; codeSent = true; code = ""; codeError = null },
+                onFailure = { message = colituErrorMessage(it.message, signingIn = true) },
+            )
+        }
+    }
+
+    fun verifyCode() {
+        if (loading) return
+        if (code.length != 6) {
+            codeError = loc["auth.code.err"]
+            return
+        }
+        focus.clearFocus()
+        loading = true
+        message = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                safeCall { ColituAuthRepository.signInWithCode(codeEmail, code, inviteCode) }
+            }
+            loading = false
+            if (result.isFailure) code = ""
+            handle(result)
+        }
+    }
+
+    fun setMethod(value: SignInMethod) {
+        method = value
+        // A code belongs to the address it was sent to.
+        if (codeSent && codeEmail != email.trim()) {
+            codeSent = false
+            code = ""
+        }
+        message = null
+        emailError = null
+        passwordError = null
+        codeError = null
+    }
+
     fun setMode(value: AuthMode) {
         if (mode == value) return
         mode = value
@@ -184,139 +292,248 @@ fun AuthScreen(initialMessage: String?, register: Boolean, onSignedIn: () -> Uni
         termsError = null
     }
 
+    // System back walks the steps back instead of closing the app.
+    androidx.activity.compose.BackHandler(enabled = !loading && (forgot || isRegister || method != SignInMethod.Choose)) {
+        when {
+            forgot -> forgot = false
+            isRegister -> setMode(AuthMode.Login)
+            else -> setMethod(SignInMethod.Choose)
+        }
+    }
+
+    // Sign-in methods, as on colitu.com/login: pick one first, then its step.
+    // Not on a TV: it has no browser that could bring the answer back; it has its own QR sign-in.
+    val providers: @Composable () -> Unit = {
+        if (ColituTv.isTv) {
+            Unit
+        } else if (webFinishing) {
+            CText(loc["auth.web.finishing"], ColituText.muted, Modifier.fillMaxWidth(), align = TextAlign.Center)
+        } else if (webWaiting) {
+            CText(loc["auth.web.waiting"], ColituText.muted, Modifier.fillMaxWidth(), align = TextAlign.Center)
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                ColituLinkButton(loc["auth.web.cancel"], { ColituAuthRepository.cancelBrowserSignIn() })
+            }
+        } else {
+            ColituProviderButton(loc["auth.web.google"], if (loading) null else ({ startWeb("google") }), ColituProvider.Google)
+            Spacer(Modifier.height(10.dp))
+            ColituProviderButton(loc["auth.web.telegram"], if (loading) null else ({ startWeb("telegram") }), ColituProvider.Telegram)
+        }
+    }
+    val notice: @Composable () -> Unit = {
+        message?.let {
+            Spacer(Modifier.height(16.dp))
+            ColituNotice(it)
+            // Device limit at sign-in: Premium allows more devices. Only
+            // where the build may link to the website (not the Play build,
+            // which sells in the app after sign-in).
+            if (it == loc["err.deviceLimit"] && upsellRoute == ColituUpsell.Route.Web) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                    ColituLinkButton(loc["upsell.moreDevices"], { openUrl(context, PRICING_URL) }, icon = ColituIcons.ArrowUpRightSquare)
+                }
+            }
+        }
+    }
+    val back: @Composable () -> Unit = {
+        ColituLinkButton("← " + loc["auth.method.back"], if (loading) null else ({ setMethod(SignInMethod.Choose) }))
+        Spacer(Modifier.height(10.dp))
+    }
+    val emailField: @Composable (ImeAction, (() -> Unit)?) -> Unit = { ime, onDone ->
+        ColituField(
+            value = email,
+            onChange = { email = it.take(MAX_EMAIL_LENGTH) },
+            label = loc["auth.email"],
+            hint = loc["auth.emailHint"],
+            keyboardType = KeyboardType.Email,
+            imeAction = ime,
+            onSubmit = onDone,
+            prefix = ColituIcons.Mail,
+            error = emailError,
+            enabled = !loading,
+        )
+    }
+    val passwordField: @Composable () -> Unit = {
+        ColituField(
+            value = password,
+            onChange = { password = it.take(MAX_PASSWORD_LENGTH) },
+            label = loc["auth.password"],
+            hint = loc["auth.passwordHint"],
+            password = !showPassword,
+            keyboardType = KeyboardType.Password,
+            imeAction = if (isRegister) ImeAction.Next else ImeAction.Done,
+            onSubmit = if (isRegister) null else ({ submit() }),
+            prefix = ColituIcons.Lock,
+            error = passwordError,
+            enabled = !loading,
+            suffix = {
+                Box(
+                    Modifier.size(40.dp).clip(CircleShape).pressable({ showPassword = !showPassword }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ColituIcon(
+                        if (showPassword) ColituIcons.EyeSlash else ColituIcons.Eye,
+                        ColituColors.dim,
+                        20.dp,
+                        description = loc["auth.show"],
+                    )
+                }
+            },
+        )
+    }
+    // Two lines, centred: "New to Colitu?" over its link, so long translations never clip.
+    val switchLine: @Composable (String, String, () -> Unit) -> Unit = { text, link, onClick ->
+        Spacer(Modifier.height(18.dp))
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            CText(text, ColituText.small, align = TextAlign.Center)
+            ColituLinkButton(link, if (loading) null else onClick)
+        }
+    }
+
     val form: @Composable () -> Unit = {
         if (forgot) {
             PasswordResetPanel(email, onBack = { forgot = false }, onSignedIn = onSignedIn, onVerify = onVerify, onMfa = onMfa)
         } else if (ColituTv.isTv && !usePassword) {
             TvLinkPanel(onSignedIn = onSignedIn, onVerify = onVerify, onUsePassword = { usePassword = true })
-        } else ColituPanel(padding = PaddingValues(start = 18.dp, top = 16.dp, end = 18.dp, bottom = 20.dp)) {
+        } else Box(Modifier.fillMaxWidth()) {
             Column {
-                ColituSegment(
-                    AuthMode.entries,
-                    mode,
-                    { setMode(it) },
-                    { if (it == AuthMode.Login) loc["auth.login"] else loc["auth.register"] },
-                    height = 44.dp,
-                )
-                Spacer(Modifier.height(20.dp))
-                ColituField(
-                    value = email,
-                    onChange = { email = it.take(MAX_EMAIL_LENGTH) },
-                    label = loc["auth.email"],
-                    hint = loc["auth.emailHint"],
-                    keyboardType = KeyboardType.Email,
-                    prefix = ColituIcons.Mail,
-                    error = emailError,
-                    enabled = !loading,
-                )
                 if (isRegister) {
-                    CText(loc["auth.registerHint"], ColituText.small, Modifier.fillMaxWidth().padding(top = 6.dp, start = 4.dp))
-                }
-                Spacer(Modifier.height(14.dp))
-                ColituField(
-                    value = password,
-                    onChange = { password = it.take(MAX_PASSWORD_LENGTH) },
-                    label = loc["auth.password"],
-                    hint = loc["auth.passwordHint"],
-                    password = !showPassword,
-                    keyboardType = KeyboardType.Password,
-                    imeAction = if (isRegister) ImeAction.Next else ImeAction.Done,
-                    onSubmit = if (isRegister) null else ({ submit() }),
-                    prefix = ColituIcons.Lock,
-                    error = passwordError,
-                    enabled = !loading,
-                    suffix = {
-                        Box(
-                            Modifier.size(40.dp).clip(CircleShape).pressable({ showPassword = !showPassword }),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            ColituIcon(
-                                if (showPassword) ColituIcons.EyeSlash else ColituIcons.Eye,
-                                ColituColors.dim,
-                                20.dp,
-                                description = loc["auth.show"],
-                            )
+                    providers()
+                    if (!webWaiting) {
+                        if (!ColituTv.isTv) {
+                            Spacer(Modifier.height(16.dp))
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                ColituDivider(Modifier.weight(1f))
+                                CText(loc["auth.web.or"], ColituText.small, Modifier.padding(horizontal = 12.dp))
+                                ColituDivider(Modifier.weight(1f))
+                            }
+                            Spacer(Modifier.height(16.dp))
                         }
-                    },
-                )
-                if (!isRegister) {
-                    Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.CenterEnd) {
-                        ColituLinkButton(loc["auth.forgot"], if (loading) null else ({
-                            message = null
-                            forgot = true
-                        }))
-                    }
-                }
-                if (isRegister) {
-                    Spacer(Modifier.height(14.dp))
-                    ColituField(
-                        value = repeat,
-                        onChange = { repeat = it.take(MAX_PASSWORD_LENGTH) },
-                        label = loc["auth.passwordRepeat"],
-                        password = !showPassword,
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done,
-                        onSubmit = { submit() },
-                        prefix = ColituIcons.Lock,
-                        error = repeatError,
-                        enabled = !loading,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    if (inviteOpen) {
+                        emailField(ImeAction.Next, null)
+                        CText(loc["auth.registerHint"], ColituText.small, Modifier.fillMaxWidth().padding(top = 6.dp, start = 4.dp))
+                        Spacer(Modifier.height(14.dp))
+                        passwordField()
+                        Spacer(Modifier.height(14.dp))
                         ColituField(
-                            value = inviteCode,
-                            onChange = { inviteCode = ColituInvite.sanitize(it) },
-                            label = loc["auth.inviteLabel"],
-                            hint = "ABC123",
+                            value = repeat,
+                            onChange = { repeat = it.take(MAX_PASSWORD_LENGTH) },
+                            label = loc["auth.passwordRepeat"],
+                            password = !showPassword,
+                            keyboardType = KeyboardType.Password,
                             imeAction = ImeAction.Done,
                             onSubmit = { submit() },
-                            prefix = ColituIcons.Gift,
+                            prefix = ColituIcons.Lock,
+                            error = repeatError,
                             enabled = !loading,
                         )
-                        if (linkedInvite != null && ColituInvite.normalize(inviteCode) != null) {
-                            CText(loc["auth.inviteNote"], ColituText.small, Modifier.fillMaxWidth().padding(top = 6.dp, start = 4.dp))
+                        Spacer(Modifier.height(10.dp))
+                        if (inviteOpen) {
+                            ColituField(
+                                value = inviteCode,
+                                onChange = { inviteCode = ColituInvite.sanitize(it) },
+                                label = loc["auth.inviteLabel"],
+                                hint = "ABC123",
+                                imeAction = ImeAction.Done,
+                                onSubmit = { submit() },
+                                prefix = ColituIcons.Gift,
+                                enabled = !loading,
+                            )
+                            if (linkedInvite != null && ColituInvite.normalize(inviteCode) != null) {
+                                CText(loc["auth.inviteNote"], ColituText.small, Modifier.fillMaxWidth().padding(top = 6.dp, start = 4.dp))
+                            }
+                            // A code that arrived through a link is kept on the phone until used: it can be dropped before signing up.
+                            if (linkedInvite != null) {
+                                ColituLinkButton(loc["auth.inviteClear"], if (loading) null else ({
+                                    ColituInvite.clear()
+                                    inviteCode = ""
+                                }))
+                            }
+                        } else {
+                            ColituLinkButton(loc["auth.inviteLink"], if (loading) null else ({ inviteOpen = true }))
                         }
-                        // A code that arrived through a link is kept on the phone until used: it can be dropped before signing up.
-                        if (linkedInvite != null) {
-                            ColituLinkButton(loc["auth.inviteClear"], if (loading) null else ({
-                                ColituInvite.clear()
-                                inviteCode = ""
+                        Spacer(Modifier.height(10.dp))
+                        ColituCheck(acceptTerms, {
+                            acceptTerms = it
+                            termsError = null
+                        }) {
+                            CText(loc["auth.terms"], ColituText.muted.copy(fontSize = 13.5.sp))
+                        }
+                        termsError?.let {
+                            CText(it, ColituText.small, Modifier.padding(top = 6.dp, start = 32.dp), color = ColituColors.danger)
+                        }
+                    }
+                    notice()
+                    if (!webWaiting) {
+                        Spacer(Modifier.height(20.dp))
+                        ColituButton(loc["auth.submitRegister"], { submit() }, loading = loading)
+                    }
+                    switchLine(loc["auth.have"], loc["auth.submitLogin"]) { setMode(AuthMode.Login) }
+                } else when (method) {
+                    SignInMethod.Choose -> {
+                        providers()
+                        if (!webWaiting) {
+                            Spacer(Modifier.height(10.dp))
+                            ColituProviderButton(loc["auth.method.code"], if (loading) null else ({ setMethod(SignInMethod.Code) }), ColituProvider.Plain, icon = ColituIcons.Mail)
+                            Spacer(Modifier.height(10.dp))
+                            ColituProviderButton(loc["auth.method.password"], if (loading) null else ({ setMethod(SignInMethod.Password) }), ColituProvider.Plain, icon = ColituIcons.Lock)
+                        }
+                        notice()
+                        switchLine(loc["auth.new"], loc["auth.newLink"]) { setMode(AuthMode.Register) }
+                    }
+                    SignInMethod.Password -> {
+                        back()
+                        emailField(ImeAction.Next, null)
+                        Spacer(Modifier.height(14.dp))
+                        passwordField()
+                        Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.CenterEnd) {
+                            ColituLinkButton(loc["auth.forgot"], if (loading) null else ({
+                                message = null
+                                forgot = true
                             }))
                         }
-                    } else {
-                        ColituLinkButton(loc["auth.inviteLink"], if (loading) null else ({ inviteOpen = true }))
+                        notice()
+                        Spacer(Modifier.height(20.dp))
+                        ColituButton(loc["auth.submitLogin"], { submit() }, loading = loading)
+                        Spacer(Modifier.height(12.dp))
+                        CText(loc["auth.remember"], ColituText.small, Modifier.fillMaxWidth(), align = TextAlign.Center)
+                        Spacer(Modifier.height(4.dp))
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            ColituLinkButton(loc["auth.code.instead"], if (loading) null else ({ setMethod(SignInMethod.Code) }))
+                        }
                     }
-                    Spacer(Modifier.height(10.dp))
-                    ColituCheck(acceptTerms, {
-                        acceptTerms = it
-                        termsError = null
-                    }) {
-                        CText(loc["auth.terms"], ColituText.muted.copy(fontSize = 13.5.sp))
-                    }
-                    termsError?.let {
-                        CText(it, ColituText.small, Modifier.padding(top = 6.dp, start = 32.dp), color = ColituColors.danger)
-                    }
-                }
-                message?.let {
-                    Spacer(Modifier.height(16.dp))
-                    ColituNotice(it)
-                    // Device limit at sign-in: Premium allows more devices. Only
-                    // where the build may link to the website (not the Play build,
-                    // which sells in the app after sign-in).
-                    if (it == loc["err.deviceLimit"] && upsellRoute == ColituUpsell.Route.Web) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                            ColituLinkButton(loc["upsell.moreDevices"], { openUrl(context, PRICING_URL) }, icon = ColituIcons.ArrowUpRightSquare)
+                    SignInMethod.Code -> {
+                        back()
+                        if (!codeSent) {
+                            emailField(ImeAction.Done) { sendCode() }
+                            CText(loc["auth.code.hint"], ColituText.small, Modifier.fillMaxWidth().padding(top = 6.dp, start = 4.dp))
+                            notice()
+                            Spacer(Modifier.height(20.dp))
+                            ColituButton(loc["auth.code.send"], { sendCode() }, loading = loading)
+                        } else {
+                            CText(loc.format("reset.sent", "email" to codeEmail), ColituText.muted, Modifier.fillMaxWidth())
+                            Spacer(Modifier.height(14.dp))
+                            ColituField(
+                                value = code,
+                                onChange = { value -> code = value.filter { it.isDigit() }.take(6); codeError = null },
+                                label = loc["auth.code.label"],
+                                hint = "123456",
+                                keyboardType = KeyboardType.NumberPassword,
+                                imeAction = ImeAction.Done,
+                                onSubmit = { verifyCode() },
+                                prefix = ColituIcons.Lock,
+                                error = codeError,
+                                enabled = !loading,
+                            )
+                            notice()
+                            Spacer(Modifier.height(20.dp))
+                            ColituButton(loc["auth.submitLogin"], { verifyCode() }, loading = loading)
+                            Spacer(Modifier.height(8.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                ColituLinkButton(loc["auth.code.changeEmail"], if (loading) null else ({ codeSent = false; code = ""; message = null }))
+                                ColituLinkButton(loc["auth.code.resend"], if (loading) null else ({ sendCode() }))
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.height(20.dp))
-                ColituButton(
-                    if (isRegister) loc["auth.submitRegister"] else loc["auth.submitLogin"],
-                    { submit() },
-                    loading = loading,
-                )
-                Spacer(Modifier.height(12.dp))
-                CText(loc["auth.remember"], ColituText.small, Modifier.fillMaxWidth(), align = TextAlign.Center)
                 if (ColituTv.isTv) {
                     Spacer(Modifier.height(8.dp))
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -340,49 +557,69 @@ fun AuthScreen(initialMessage: String?, register: Boolean, onSignedIn: () -> Uni
         return
     }
 
-    ColituBackdrop {
+    // Phone: as plain as colitu.com/login. The logo and the methods sit in the
+    // middle of the screen (no "Sign in" heading); flags and the quiet footer at
+    // the bottom. A long form (sign-up, open keyboard) scrolls instead.
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(AuthBackground)) {
+        val screen = maxHeight
         Column(
             Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = screen)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 28.dp),
+                .padding(start = 24.dp, top = 8.dp, end = 24.dp, bottom = 16.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { ColituWordmark(height = 14.dp) }
-                Box(Modifier.width(132.dp)) {
-                    ColituSegment(ColituLoc.languages, loc.language, { ColituLoc.setLanguage(it) }, { if (it == "zh") "中文" else it.uppercase() }, height = 34.dp)
-                }
+            Spacer(Modifier.weight(1f).heightIn(min = 24.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { ColituWordmark(height = 18.dp) }
+            Spacer(Modifier.height(40.dp))
+            if (isRegister || forgot) {
+                CText(title, ColituText.display.copy(fontSize = 26.sp, lineHeight = 30.sp), Modifier.fillMaxWidth(), align = TextAlign.Center)
+                Spacer(Modifier.height(22.dp))
             }
-            Spacer(Modifier.height(6.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                ColituParticles(mode = ParticleMode.Sphere, size = 190.dp, energy = 0.5f)
-            }
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { ColituPill(loc["auth.kicker"], kicker = true) }
-            Spacer(Modifier.height(14.dp))
-            CText(
-                title,
-                ColituText.display.copy(fontSize = 30.sp, lineHeight = 34.sp),
-                Modifier.fillMaxWidth(),
-                align = TextAlign.Center,
-            )
-            Spacer(Modifier.height(8.dp))
-            CText(
-                subtitle,
-                ColituText.muted,
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                align = TextAlign.Center,
-            )
-            Spacer(Modifier.height(22.dp))
             form()
-            Spacer(Modifier.height(16.dp))
-            links()
+            Spacer(Modifier.weight(1f).heightIn(min = 32.dp))
+            LanguageFlags()
+            Spacer(Modifier.height(18.dp))
+            CText(loc["auth.noLogs"], ColituText.small, Modifier.fillMaxWidth(), align = TextAlign.Center, color = AuthFooter)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                ColituLinkButton(loc["settings.terms"], { openWeb(context, "/legal/terms") }, color = AuthFooter)
+                ColituLinkButton(loc["settings.privacy"], { openWeb(context, "/legal/privacy") }, color = AuthFooter)
+                ColituLinkButton(loc["settings.website"], { openWeb(context, "") }, color = AuthFooter)
+            }
         }
     }
 }
+
+/** Language picker as round flags; the chosen one is ringed, the others dimmed. */
+@Composable
+private fun LanguageFlags() {
+    val current = ColituLoc.language
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)) {
+        for (language in ColituLoc.languages) {
+            val selected = language == current
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .then(if (selected) Modifier.border(2.dp, ColituColors.lilac, CircleShape) else Modifier)
+                    .pressable({ ColituLoc.setLanguage(language) })
+                    .alpha(if (selected) 1f else 0.55f),
+                contentAlignment = Alignment.Center,
+            ) {
+                ColituFlag(LANGUAGE_FLAG[language] ?: language, size = 30.dp)
+            }
+        }
+    }
+}
+
+private val LANGUAGE_FLAG = mapOf("ru" to "ru", "tr" to "tr", "en" to "gb", "zh" to "cn")
+
+/** colitu.com/login (au-v2): near-black page, dim footer. */
+private val AuthBackground = androidx.compose.ui.graphics.Color(0xFF07080C)
+private val AuthFooter = androidx.compose.ui.graphics.Color(0xFF6F7384)
 
 /** TV sign-in: brand and language on the left, the form on the right. */
 @Composable

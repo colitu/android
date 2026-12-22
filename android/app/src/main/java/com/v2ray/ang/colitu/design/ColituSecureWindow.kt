@@ -17,6 +17,8 @@ import androidx.compose.ui.platform.LocalContext
  */
 @Composable
 fun ColituSecureWindow() {
+    // Screenshot test build only (-PcolituScreenshotTest=true): design checks need screen captures.
+    if (com.v2ray.ang.BuildConfig.COLITU_SCREENSHOT_TEST) return
     val activity = LocalContext.current.findActivity() ?: return
     DisposableEffect(activity) {
         ColituSecureWindowCount.acquire(activity)

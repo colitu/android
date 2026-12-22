@@ -138,6 +138,23 @@ object ColituPassport {
         runCatching { store.encode("demo_motion", value) }
     }
 
+    /**
+     * The user's opt-out (owner rule 2026-12-21): closing the Passport card on
+     * Home leaves the Passport altogether. Off means no card, no sync with the
+     * server, no reward notifications and no city bookkeeping; Account › App
+     * can turn it back on. Multi-process: the VPN process checks it too.
+     */
+    var enabled: Boolean by androidx.compose.runtime.mutableStateOf(runCatching { store.decodeBool("enabled", true) }.getOrDefault(true))
+        private set
+
+    fun switchEnabled(value: Boolean) {
+        enabled = value
+        runCatching { store.encode("enabled", value) }
+    }
+
+    /** Fresh read for the VPN process (the Compose state above belongs to the app process). */
+    fun enabledNow(): Boolean = runCatching { store.decodeBool("enabled", true) }.getOrDefault(true)
+
     var notify: Boolean
         get() = runCatching { store.decodeBool("notify", true) }.getOrDefault(true)
         set(value) {

@@ -50,6 +50,7 @@ object PassportSync {
 
     /** App start / back in the foreground, and right after sign-in. */
     fun onForeground() {
+        if (!ColituPassport.enabled) return
         scope.launch {
             importOnce()
             refresh(force = false)
@@ -63,6 +64,7 @@ object PassportSync {
      * in between, what the VPN process cached is shown.
      */
     fun foregroundTick(connected: Boolean) {
+        if (!ColituPassport.enabled) return
         if (PassportJson.foregroundRefreshDue(System.currentTimeMillis(), lastRefresh, connected)) {
             scope.launch { refresh(force = true) }
         } else {
@@ -80,7 +82,7 @@ object PassportSync {
 
     /** GET /client/passport; true when a state came back. Unseen events are fetched and queued. */
     suspend fun refresh(force: Boolean = true): Boolean {
-        if (!ColituTokenManager.isLoggedIn()) return false
+        if (!ColituPassport.enabled || !ColituTokenManager.isLoggedIn()) return false
         val now = System.currentTimeMillis()
         if (!force && now - lastRefresh in 0 until MIN_GAP_MS) return false
         lastRefresh = now

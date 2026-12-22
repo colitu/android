@@ -90,6 +90,17 @@
                     android:pathPrefix="/r/"
                     android:scheme="https" />
             </intent-filter>
+            <!-- Browser sign-in (Google / Telegram) returns to colitu://signin?code=…&state=… -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data
+                    android:host="signin"
+                    android:scheme="colitu" />
+            </intent-filter>
             <!-- Long-press on the quick-settings tile opens the Colitu app. -->
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />

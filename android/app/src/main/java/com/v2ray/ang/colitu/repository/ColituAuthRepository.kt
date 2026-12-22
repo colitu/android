@@ -11,6 +11,7 @@ import com.v2ray.ang.colitu.api.ColituTokenManager
 import com.v2ray.ang.colitu.data.ColituAuthResponse
 import com.v2ray.ang.colitu.data.ColituCompany
 import com.v2ray.ang.colitu.data.ColituInvite
+import kotlinx.coroutines.launch
 import com.v2ray.ang.colitu.data.ColituUser
 
 object ColituAuthRepository {
@@ -96,6 +97,94 @@ object ColituAuthRepository {
         return signIn("/auth/login", body, email, sendCode = true)
     }
 
+    // ── Sign-in through the system browser (Google / Telegram) ───────────────────
+
+    private const val BS_PREFS = "colitu_browser_signin"
+    private val bsPrefs get() = AngApplication.application.getSharedPreferences(BS_PREFS, android.content.Context.MODE_PRIVATE)
+
+    /** True while a browser sign-in is waiting for its callback. */
+    val browserSignInWaiting = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    /** True while the code of a finished browser sign-in is being exchanged. */
+    val browserSignInFinishing = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    /** Outlives the activity: the one-time code must not be lost to a rotation. */
+    private val browserSignInScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+
+    /** Result of the last callback; the sign-in screen consumes it and resets it to null. */
+    val browserSignInResult = kotlinx.coroutines.flow.MutableStateFlow<Result<ColituUser>?>(null)
+
+    /** Makes the PKCE pair and state, keeps them on disk and returns the URL to open ("google" or "telegram"). */
+    fun startBrowserSignIn(provider: String, invite: String? = null): String? {
+        val code = ColituInvite.normalize(invite).orEmpty()
+        val verifier = BrowserSignIn.randomToken()
+        val state = BrowserSignIn.randomToken()
+        val url = BrowserSignIn.startUrl(provider, BrowserSignIn.challengeOf(verifier), state, ColituLoc.language, code) ?: return null
+        bsPrefs.edit().putString("v", verifier).putString("s", state).putLong("t", System.currentTimeMillis()).apply()
+        browserSignInResult.value = null
+        browserSignInWaiting.value = true
+        return url
+    }
+
+    fun cancelBrowserSignIn() {
+        bsPrefs.edit().clear().apply()
+        browserSignInWaiting.value = false
+    }
+
+    /** True when a non-expired browser sign-in is pending (drops an expired one). */
+    fun hasPendingBrowserSignIn(): Boolean {
+        val p = bsPrefs
+        val started = p.getLong("t", 0L)
+        if (p.getString("v", null) == null) return false
+        if (BrowserSignIn.expired(started, System.currentTimeMillis())) {
+            cancelBrowserSignIn()
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Handles colitu://signin?code=…&state=…. A wrong or missing state is ignored (keep waiting);
+     * otherwise the code is exchanged once and the pending state is forgotten. The outcome goes to
+     * [browserSignInResult].
+     */
+    fun completeBrowserSignIn(uri: android.net.Uri?) {
+        if (uri == null || uri.scheme != "colitu" || uri.host != "signin") return
+        val p = bsPrefs
+        val verifier = p.getString("v", null) ?: return
+        if (!BrowserSignIn.stateMatches(p.getString("s", null), uri.getQueryParameter("state"))) return
+        val inTime = hasPendingBrowserSignIn()
+        val code = uri.getQueryParameter("code")
+        // One attempt only: forget everything before the request.
+        cancelBrowserSignIn()
+        if (!inTime || !BrowserSignIn.isCode(code)) {
+            browserSignInResult.value = Result.failure(Exception("APP_SIGNIN_INVALID"))
+            return
+        }
+        browserSignInFinishing.value = true
+        browserSignInScope.launch {
+            val result = try {
+                exchangeBrowserCode(code!!, verifier)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (result.isSuccess) ColituInvite.clear()
+            browserSignInResult.value = result
+            browserSignInFinishing.value = false
+        }
+    }
+
+    private suspend fun exchangeBrowserCode(code: String, verifier: String): Result<ColituUser> {
+        val body = JsonObject().apply {
+            addProperty("code", code)
+            addProperty("code_verifier", verifier)
+            addProperty("redirect_uri", BrowserSignIn.REDIRECT_URI)
+            addProperty("locale", ColituLoc.language)
+        }
+        // sendCode: the site only lets verified accounts confirm, but an unverified one would need its code.
+        return signIn("/auth/app-signin/exchange", body, "", sendCode = true)
+    }
+
     /**
      * Body of POST /auth/register: where the sign-up came from and, only when
      * there is a usable one, the invite code (upper-cased, 6-12 of A-Z0-9).
@@ -163,6 +252,35 @@ object ColituAuthRepository {
     }
 
     /** E-mails a six-digit password reset code. Unknown addresses get the same answer. */
+    /** Password-free sign-in, step 1: e-mails a six-digit code (POST /auth/email-code/start). */
+    suspend fun requestSignInCode(email: String): Result<Unit> {
+        val body = JsonObject().apply {
+            addProperty("email", email)
+            addProperty("locale", ColituLoc.language)
+        }
+        return when (val result = ColituApiClient.post("/auth/email-code/start", body)) {
+            is ColituApiClient.ApiResult.Success -> Result.success(Unit)
+            is ColituApiClient.ApiResult.Error -> Result.failure(Exception(result.message))
+        }
+    }
+
+    /**
+     * Step 2: the code signs in to the account with this address, or opens one
+     * (the server answers like a password sign-in, 2FA included).
+     */
+    suspend fun signInWithCode(email: String, code: String, invite: String? = null): Result<ColituUser> {
+        val body = JsonObject().apply {
+            addProperty("email", email)
+            addProperty("code", code)
+            addProperty("locale", ColituLoc.language)
+            addProperty("source", "app:android")
+            ColituInvite.normalize(invite)?.let { addProperty("invite", it) }
+        }
+        val result = signIn("/auth/email-code/verify", body, email, sendCode = false)
+        if (result.isSuccess) ColituInvite.clear()
+        return result
+    }
+
     suspend fun requestPasswordReset(email: String): Result<Unit> {
         val body = JsonObject().apply {
             addProperty("email", email)

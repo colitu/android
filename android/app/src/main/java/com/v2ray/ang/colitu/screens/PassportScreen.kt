@@ -250,9 +250,22 @@ private fun rememberTilt(enabled: Boolean): State<Offset> {
     return tilt
 }
 
-/** Colitu Passport entry on the home page: cover, count and a chevron. */
+/** The card's X: leave the Passport (no card, sync, notifications); Account › App turns it back on. */
+fun leavePassport() {
+    ColituPassport.switchEnabled(false)
+    com.v2ray.ang.colitu.app.ColituPassportNotifier.cancelShown(com.v2ray.ang.AngApplication.application)
+}
+
+/** Account › App row: turns the Passport back on and syncs it. */
+fun joinPassport() {
+    if (ColituPassport.enabled) return
+    ColituPassport.switchEnabled(true)
+    com.v2ray.ang.colitu.data.PassportSync.onForeground()
+}
+
+/** Colitu Passport entry on the home page: cover, count and a close button (or a chevron). */
 @Composable
-fun PassportCard(onOpen: () -> Unit, premium: Boolean, modifier: Modifier = Modifier) {
+fun PassportCard(onOpen: () -> Unit, premium: Boolean, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null) {
     val loc = ColituLoc
     ColituPanel(
         modifier,
@@ -270,8 +283,17 @@ fun PassportCard(onOpen: () -> Unit, premium: Boolean, modifier: Modifier = Modi
             }
             Spacer(Modifier.width(10.dp))
             CText("${ColituPassport.count}/${ColituPassport.stamps.size}", ColituText.label, color = ColituColors.lilac)
-            Spacer(Modifier.width(6.dp))
-            ColituIcon(ColituIcons.ChevronRight, ColituColors.muted, 16.dp)
+            if (onClose != null) {
+                androidx.compose.foundation.layout.Box(
+                    Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape).pressable(onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ColituIcon(ColituIcons.XMark, ColituColors.dim, 16.dp, description = loc["referral.close"])
+                }
+            } else {
+                Spacer(Modifier.width(6.dp))
+                ColituIcon(ColituIcons.ChevronRight, ColituColors.muted, 16.dp)
+            }
         }
     }
 }

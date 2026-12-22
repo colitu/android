@@ -193,24 +193,24 @@ private fun Shell(c: ColituController, welcome: String?, onWelcomeShown: () -> U
     // reads the server state after sign-in and after a connect, and opens the
     // passport from its notification.
     LaunchedEffect(c.connected, c.connectedServerId, c.autoSelection) {
-        if (c.connected) c.connectedServer?.let { com.v2ray.ang.colitu.data.ColituPassport.rememberCity(it.countryCode, it.city) }
+        if (c.connected && com.v2ray.ang.colitu.data.ColituPassport.enabled) c.connectedServer?.let { com.v2ray.ang.colitu.data.ColituPassport.rememberCity(it.countryCode, it.city) }
         // Recently used servers (this device only): Locations and the home shortcuts. Only servers
         // the user picked; an automatic or recovery pick tapped there later would switch the app
         // to manual mode, where Adaptive Connect no longer moves away from a failing server.
         if (c.connected && !c.autoSelection) c.connectedServer?.let { com.v2ray.ang.colitu.data.ColituQuickServers.recordConnected(it.id) }
     }
     LaunchedEffect(c.connected) {
-        if (c.connected) com.v2ray.ang.colitu.data.PassportSync.refreshLater(5_000L)
+        if (c.connected && com.v2ray.ang.colitu.data.ColituPassport.enabled) com.v2ray.ang.colitu.data.PassportSync.refreshLater(5_000L)
     }
     // An admin took something away: one short neutral notice per batch.
     LaunchedEffect(com.v2ray.ang.colitu.data.PassportSync.updatedNotice) {
-        if (com.v2ray.ang.colitu.data.PassportSync.updatedNotice > 0) c.showToast(loc["passport.updated"], error = false)
+        if (com.v2ray.ang.colitu.data.PassportSync.updatedNotice > 0 && com.v2ray.ang.colitu.data.ColituPassport.enabled) c.showToast(loc["passport.updated"], error = false)
     }
     LaunchedEffect(c.user != null) {
         if (c.user != null) com.v2ray.ang.colitu.data.PassportSync.onForeground()
     }
     LaunchedEffect(com.v2ray.ang.colitu.data.ColituPassport.openRequested) {
-        if (com.v2ray.ang.colitu.data.ColituPassport.openRequested) {
+        if (com.v2ray.ang.colitu.data.ColituPassport.openRequested && com.v2ray.ang.colitu.data.ColituPassport.enabled) {
             com.v2ray.ang.colitu.data.ColituPassport.openRequested = false
             tab = ColituTab.Home
             passportOpen = true
@@ -266,7 +266,7 @@ private fun Shell(c: ColituController, welcome: String?, onWelcomeShown: () -> U
                 )
                 ColituTab.Locations -> LocationsTab(c, onOpenPlan = { tab = ColituTab.Plan })
                 ColituTab.Plan -> PlanTab(c)
-                ColituTab.Support -> SupportTab(c)
+                ColituTab.Support -> SupportTab(c, onHowItWorks = onHowItWorks)
                 ColituTab.Account -> AccountTab(
                     c,
                     onOpenPlan = { tab = ColituTab.Plan },
@@ -276,6 +276,7 @@ private fun Shell(c: ColituController, welcome: String?, onWelcomeShown: () -> U
                     onOpenSplit = { splitOpen = true },
                     onOpenRotation = { rotationOpen = true },
                     onOpenReferral = { referralOpen = true },
+                    onOpenPassport = { tab = ColituTab.Home; passportOpen = true },
                     revealPrivacy = revealPrivacy,
                     onPrivacyRevealed = { revealPrivacy = false },
                 )
@@ -286,7 +287,10 @@ private fun Shell(c: ColituController, welcome: String?, onWelcomeShown: () -> U
     if (ColituTv.isTv) {
         ColituBackdrop {
             Row(Modifier.fillMaxSize()) {
-                TvMenu(items, tab.ordinal, c.user?.email.orEmpty()) { tab = ColituTab.entries[it] }
+                TvMenu(items, tab.ordinal, c.user?.email.orEmpty()) {
+                    passportOpen = false
+                    tab = ColituTab.entries[it]
+                }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     pages(Modifier.fillMaxSize())
                     ColituToast(
@@ -307,6 +311,20 @@ private fun Shell(c: ColituController, welcome: String?, onWelcomeShown: () -> U
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .padding(start = 20.dp, end = 20.dp, bottom = maxOf(bottomInset, 14.dp) + 80.dp),
+            )
+            // Content scrolling under the floating tab bar fades out instead of showing through it.
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(maxOf(bottomInset, 14.dp) + 96.dp)
+                    .background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to androidx.compose.ui.graphics.Color.Transparent,
+                            0.45f to com.v2ray.ang.colitu.design.ColituColors.bg.copy(alpha = 0.92f),
+                            1f to com.v2ray.ang.colitu.design.ColituColors.bg,
+                        ),
+                    ),
             )
             Box(Modifier.align(Alignment.BottomCenter).padding(bottom = maxOf(bottomInset, 14.dp))) {
                 ColituNavBar(items, tab.ordinal, {
@@ -333,7 +351,8 @@ private fun Shell(c: ColituController, welcome: String?, onWelcomeShown: () -> U
     }
 
     ColituSurveyHost(c)
-    if (!ColituTv.isTv) PassportRevealHost(c)
+    // No reward reveals once the user has left the Passport.
+    if (!ColituTv.isTv && com.v2ray.ang.colitu.data.ColituPassport.enabled) PassportRevealHost(c)
 
     if (confirmSignOut) {
         ColituConfirmDialog(

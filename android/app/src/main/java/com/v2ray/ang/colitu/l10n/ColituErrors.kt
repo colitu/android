@@ -37,6 +37,7 @@ fun colituErrorMessage(code: String?, signingIn: Boolean = false): String {
         "INVALID_PREFERENCE" -> loc["rotation.err.few"]
         "REGION_NOT_SUPPORTED" -> loc["err.region"]
         "TRIAL_ALREADY_USED" -> loc["err.trialUsed"]
+        "APP_SIGNIN_INVALID" -> loc["auth.web.failed"]
         "EMAIL_NOT_VERIFIED" -> loc["err.notVerified"]
         "VERIFICATION_CODE_INVALID" -> loc["verify.err.invalid"]
         "VERIFICATION_CODE_EXPIRED" -> loc["verify.err.expired"]

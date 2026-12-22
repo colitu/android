@@ -55,6 +55,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -80,6 +81,9 @@ import com.v2ray.ang.colitu.design.ColituButtonKind
 import com.v2ray.ang.colitu.design.ColituColors
 import com.v2ray.ang.colitu.design.ColituField
 import com.v2ray.ang.colitu.design.ColituGradients
+import com.v2ray.ang.colitu.design.ColituGroup
+import com.v2ray.ang.colitu.design.ColituGroupHeader
+import com.v2ray.ang.colitu.design.ColituGroupRow
 import com.v2ray.ang.colitu.design.ColituIcon
 import com.v2ray.ang.colitu.design.ColituIcons
 import com.v2ray.ang.colitu.design.ColituLinkButton
@@ -113,7 +117,7 @@ import java.util.Locale
  * seconds while it is open.
  */
 @Composable
-fun SupportTab(c: ColituController) {
+fun SupportTab(c: ColituController, onHowItWorks: () -> Unit = {}) {
     val loc = ColituLoc
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -163,18 +167,18 @@ fun SupportTab(c: ColituController) {
         else -> ShellScroll {
             CText(loc["support.title"], ColituText.h1)
             Spacer(Modifier.height(6.dp))
-            CText(loc["support.sub"], ColituText.muted)
+            LiveBadge()
+            Spacer(Modifier.height(6.dp))
+            CText(loc["support.subShort"], ColituText.muted, maxLines = 1)
             Spacer(Modifier.height(16.dp))
             ColituButton(loc["support.new"], { composing = true }, icon = ColituIcons.Plus, height = 50.dp)
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                ColituLinkButton(loc["support.help"], { openUrl(context, "https://docs.colitu.com/${loc.language}") }, icon = ColituIcons.Book)
-            }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(10.dp))
+            QuickHelp { slug -> openUrl(context, helpUrl(slug)) }
+            ColituGroupHeader(loc["support.mine"])
             when {
                 loading -> Box(Modifier.fillMaxWidth().padding(vertical = 30.dp), contentAlignment = Alignment.Center) { ColituSpinner() }
                 listError != null -> ColituNotice(listError!!)
-                conversations.isEmpty() -> Box(Modifier.fillMaxWidth().padding(vertical = 30.dp), contentAlignment = Alignment.Center) {
+                conversations.isEmpty() -> Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
                     CText(loc["support.empty"], ColituText.muted)
                 }
                 // Bounded: these rows live in a plain scrolling column, so a
@@ -185,15 +189,106 @@ fun SupportTab(c: ColituController) {
                     Spacer(Modifier.height(8.dp))
                 }
             }
+            // Help centre, the tour and e-mail (the account tab's "Help and support" opens this tab).
+            ColituGroupHeader(loc["support.more"])
+            val more = mutableListOf<@Composable () -> Unit>()
+            more.add { ColituGroupRow(loc["support.help"], icon = ColituIcons.Book, onClick = { openUrl(context, helpUrl(null)) }) }
+            // The tour and the mail app are phone things; a TV has no use or app for them.
+            if (!ColituTv.isTv) {
+                more.add { ColituGroupRow(loc["account.howItWorks"], icon = ColituIcons.PlayCircle, onClick = onHowItWorks) }
+                more.add {
+                    ColituGroupRow(loc["account.mail"], icon = ColituIcons.Mail, onClick = {
+                        val body = "\n\n—\nColitu Android ${com.v2ray.ang.BuildConfig.VERSION_NAME} (${com.v2ray.ang.BuildConfig.VERSION_CODE})\n" +
+                            "Android ${android.os.Build.VERSION.RELEASE} · ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\n" +
+                            "Device ${com.v2ray.ang.colitu.api.ColituTokenManager.getDeviceId().orEmpty()}"
+                        if (!openSupportMail(context, body)) c.showToast(loc["account.mailUnavailable"], error = true)
+                    })
+                }
+            }
+            ColituGroup(*more.toTypedArray())
+        }
+    }
+}
+
+/** Help-centre page in the app language; null = the help centre's home. */
+private fun helpUrl(slug: String?): String =
+    "https://docs.colitu.com/${ColituLoc.language}" + (slug?.let { "/$it" } ?: "")
+
+/** "● A real person · reply in ~1 h" under the title. */
+@Composable
+private fun LiveBadge() {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(ColituColors.success.copy(alpha = 0.14f))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(7.dp).clip(CircleShape).background(ColituColors.success))
+        Spacer(Modifier.width(7.dp))
+        CText(ColituLoc["support.live"], ColituText.small, color = ColituColors.success, size = 12.5.sp, weight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/** Three quick help-centre articles and "All questions" (the help centre's home). */
+@Composable
+private fun QuickHelp(onOpen: (String?) -> Unit) {
+    val loc = ColituLoc
+    // Pills scroll on their own line; "All questions" sits under them on the right, so nothing is cut.
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickPill(loc["support.quick.connect"]) { onOpen("connection-problems") }
+            QuickPill(loc["support.quick.speed"]) { onOpen("speed-optimization") }
+            QuickPill(loc["support.quick.payment"]) { onOpen("payment-problems") }
+        }
+        Row(
+            Modifier.align(Alignment.End).clip(RoundedCornerShape(50)).pressable({ onOpen(null) }).padding(start = 6.dp, top = 7.dp, end = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CText(loc["support.allQuestions"], ColituText.small, color = ColituColors.lilac, size = 12.5.sp, weight = FontWeight.SemiBold, maxLines = 1)
+            ColituIcon(ColituIcons.ChevronRight, ColituColors.lilac, 12.dp)
         }
     }
 }
 
 @Composable
+private fun QuickPill(text: String, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        Modifier
+            .clip(shape)
+            .background(ColituColors.surface2)
+            .border(1.dp, ColituColors.line, shape)
+            .pressable(onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+    ) { CText(text, ColituText.small, color = ColituColors.text, size = 12.5.sp, maxLines = 1) }
+}
+
+/**
+ * One request: subject and date on top, last message and the status on the
+ * bottom line. Open requests are bright with a lavender edge; resolved and
+ * closed ones are dimmed.
+ */
+@Composable
 private fun ConversationRow(conversation: ColituSupportConversation, modifier: Modifier, onClick: () -> Unit) {
     val loc = ColituLoc
-    ColituTile(modifier, onClick = onClick, padding = PaddingValues(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 12.dp)) {
-        Column {
+    val done = conversation.status == "resolved" || conversation.status == "closed"
+    val shape = RoundedCornerShape(ColituRadius.md)
+    Box(
+        modifier
+            .fillMaxWidth()
+            .alpha(if (done) 0.6f else 1f)
+            .clip(shape)
+            .background(ColituColors.surface)
+            .border(1.dp, if (done) ColituColors.line else ColituColors.lilac.copy(alpha = 0.45f), shape)
+            .pressable(onClick),
+    ) {
+        if (!done) Box(Modifier.align(Alignment.CenterStart).width(3.dp).height(40.dp).clip(RoundedCornerShape(50)).background(ColituColors.lilac))
+        Column(Modifier.padding(start = 14.dp, top = 12.dp, end = 10.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CText(conversation.subject.ifBlank { loc["support.title"] }, ColituText.label, Modifier.weight(1f), maxLines = 1)
                 conversation.lastMessageAt?.let {
@@ -201,7 +296,7 @@ private fun ConversationRow(conversation: ColituSupportConversation, modifier: M
                     CText(shortTime(it), ColituText.small, color = ColituColors.dim)
                 }
             }
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CText(conversation.lastMessage.replace('\n', ' '), ColituText.small, Modifier.weight(1f), maxLines = 1)
                 if (conversation.unread > 0) {
@@ -211,9 +306,11 @@ private fun ConversationRow(conversation: ColituSupportConversation, modifier: M
                         contentAlignment = Alignment.Center,
                     ) { CText(conversation.unread.coerceAtMost(9).toString(), ColituText.small, color = Color.White, size = 10.sp, weight = FontWeight.Bold) }
                 }
+                Spacer(Modifier.width(8.dp))
+                StatusBadge(conversation.status)
+                Spacer(Modifier.width(4.dp))
+                ColituIcon(ColituIcons.ChevronRight, ColituColors.dim, 14.dp)
             }
-            Spacer(Modifier.height(8.dp))
-            StatusBadge(conversation.status)
         }
     }
 }

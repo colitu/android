@@ -29,6 +29,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -112,6 +114,7 @@ import com.v2ray.ang.colitu.design.ColituRoundIcon
 import com.v2ray.ang.colitu.design.ColituText
 import com.v2ray.ang.colitu.design.ColituTv
 import com.v2ray.ang.colitu.design.focusRing
+import com.v2ray.ang.colitu.design.rowFocus
 import com.v2ray.ang.colitu.l10n.ColituLoc
 import com.v2ray.ang.colitu.l10n.ColituServerNames
 import java.util.Locale
@@ -160,12 +163,6 @@ private fun categoryIcon(category: String): ImageVector = when (category) {
 // The same numbers as the iOS list (lib/pages/colitu/shell/locations_tab.dart); keep the two in step.
 
 private val CardRadius = 24.dp
-private val CardPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp)
-private val CardPaddingVertical = 16.dp
-private val CardGap = 12.dp
-private val RowMinHeight = 76.dp
-private val FlagSize = 44.dp
-private val FlagGap = 14.dp
 private val FieldRadius = 18.dp
 
 /** Border of the selected or connected row: a soft violet line, no fill. */
@@ -238,12 +235,12 @@ private class Keys {
 }
 
 /**
- * Server list, the same as on iOS: title with the "fastest server" shortcut,
- * search, category chips, a sort menu, the recommended locations and then
- * every other one. A row is one calm card: round flag, country, one muted
- * line (city or "N locations") and the ping. A country with several cities
- * opens inside its own card. The list is lazy: a long server list never
- * composes all rows at once.
+ * Server list: title, search, filter pills (All, AI, Streaming, Whitelist, Multihop: only
+ * those the list has), one fixed "Auto-select (fastest)" card, favourites and recent servers
+ * as small pills, then every server in ONE dark card with hairline rows: round flag, country
+ * on one line, "● 56 ms" and the favourite star. A country with several cities opens its
+ * cities inside the card. Recommended countries carry a small tag and come first. The list is
+ * lazy: a long server list never composes all rows at once.
  */
 @Composable
 fun LocationsTab(c: ColituController, onOpenPlan: () -> Unit) {
@@ -251,49 +248,64 @@ fun LocationsTab(c: ColituController, onOpenPlan: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var chosenFilter by rememberSaveable { mutableStateOf("all") }
     var chosenSort by rememberSaveable { mutableStateOf(SortBy.Ping) }
-    // Simple mode: one flat list by ping, no categories, sort menu or multihop routes.
+    // Simple mode: one list by ping, no categories, sort menu or multihop routes (the whitelist filter stays).
     val advanced = c.advancedMode
-    val filter = if (advanced) chosenFilter else "all"
+    val filter = when {
+        advanced -> chosenFilter
+        chosenFilter == FILTER_WHITELIST -> FILTER_WHITELIST
+        else -> "all"
+    }
     val sort = if (advanced) chosenSort else SortBy.Ping
     LaunchedEffect(Unit) { c.measurePings() }
     val q = fold(query.trim())
     // Cities of one country tie on the title, so they sort by city inside a group.
     val byName = compareBy<ColituServer> { c.titleOf(it) }.thenBy { ColituServerNames.city(it.city) }.thenBy { it.displayName }
+    val order = when (sort) {
+        SortBy.Ping -> compareBy<ColituServer> { c.pingOf(it) ?: Int.MAX_VALUE }.then(byName)
+        SortBy.Load -> compareBy<ColituServer> { loadPercent(it) ?: Int.MAX_VALUE }.then(byName)
+        SortBy.Name -> byName
+    }
     // Unreachable with the VPN off (two failed rounds): left out, see ColituReachability.
     val hidden = c.hiddenServerIds
-    val items = c.servers
+    val serverFilter = filter.takeIf { it != FILTER_WHITELIST && it != FILTER_MULTIHOP }
+    val items = if (serverFilter == null) emptyList() else c.servers
         .filter { server ->
-            server.id !in hidden && server.inCategory(filter) && (q.isEmpty() || fold("${c.titleOf(server)} ${ColituServerNames.city(server.city)} ${server.displayName} ${server.city.orEmpty()} ${server.countryCode.orEmpty()}").contains(q))
+            server.id !in hidden && server.inCategory(serverFilter) && (q.isEmpty() || fold("${c.titleOf(server)} ${ColituServerNames.city(server.city)} ${server.displayName} ${server.city.orEmpty()} ${server.countryCode.orEmpty()}").contains(q))
         }
-        .sortedWith(
-            compareBy<ColituServer> { if (it.isAvailable) 0 else 1 }.then(
-                when (sort) {
-                    SortBy.Ping -> compareBy<ColituServer> { c.pingOf(it) ?: Int.MAX_VALUE }.then(byName)
-                    SortBy.Load -> compareBy<ColituServer> { loadPercent(it) ?: Int.MAX_VALUE }.then(byName)
-                    SortBy.Name -> byName
-                },
-            ),
-        )
-    // RU only: an extra "Whitelist" row per whitelist server at the very top (found by the search by country, city
-    // in any app language and "whitelist" words; hidden by category filters; not by local unreachability, they dial the relay).
-    val whitelistRows = if (filter == "all") ColituWhitelistRow.rows(c.servers, c.lastClientCountry).filter { ColituWhitelistRow.matches(it, query) } else emptyList()
-    val recommended = recommended(c, items)
-    val rest = items.filterNot { it in recommended }
-    // A search shows matches flat; otherwise a country with several servers becomes one expandable card.
-    val restEntries = groupByCountry(rest, if (c.autoSelection || c.whitelistRowId != null) null else c.selectedServerId, flat = q.isNotEmpty())
-    // Multihop routes have no use-case categories: they show under "All" only. The flag and name
-    // of the exit and the entry both count for the search.
-    val routeItems = if (filter != "all" || !advanced) emptyList() else c.routes
+        .sortedWith(compareBy<ColituServer> { if (it.isAvailable) 0 else 1 }.then(order))
+    // RU only: a "Whitelist" row per whitelist server (found by the search by country, city in any app
+    // language and "whitelist" words; not hidden by local unreachability, they dial the relay).
+    val allWhitelist = ColituWhitelistRow.rows(c.servers, c.lastClientCountry)
+    // Owner rule (2026-12-21): the whitelist rows always lead the "All" list, not only under their filter.
+    val whitelistRows = when {
+        filter == FILTER_WHITELIST || filter == "all" -> if (q.isEmpty()) allWhitelist else allWhitelist.filter { ColituWhitelistRow.matches(it, query) }
+        else -> emptyList()
+    }
+    // Multihop routes have no use-case categories: their own filter, and the search under "All".
+    // The flag and name of the exit and the entry both count for the search.
+    val routeItems = if (!advanced || !(filter == FILTER_MULTIHOP || (filter == "all" && q.isNotEmpty()))) emptyList() else c.routes
         .filter { route ->
-            route.id !in hidden && (q.isEmpty() || fold("${route.displayName} ${ColituServerNames.route(route.displayName)} ${route.route?.entry?.label.orEmpty()} ${route.route?.exit?.label.orEmpty()} ${route.route?.entry?.country.orEmpty()} ${route.route?.exit?.country.orEmpty()}").contains(q))
+            route.id !in hidden && (q.isEmpty() || fold("${route.displayName} ${routeName(route)} ${ColituServerNames.route(route.displayName)} ${route.route?.entry?.label.orEmpty()} ${route.route?.exit?.label.orEmpty()} ${route.route?.entry?.country.orEmpty()} ${route.route?.exit?.country.orEmpty()}").contains(q))
         }
-        .sortedWith(
-            when (sort) {
-                SortBy.Ping -> compareBy<ColituServer> { c.pingOf(it) ?: Int.MAX_VALUE }.then(byName)
-                SortBy.Load -> compareBy<ColituServer> { loadPercent(it) ?: Int.MAX_VALUE }.then(byName)
-                SortBy.Name -> byName
-            },
-        )
+        .sortedWith(order)
+    // A search shows matches flat; otherwise a country with several servers becomes one accordion row.
+    val grouped = groupByCountry(items, if (c.autoSelection || c.whitelistRowId != null) null else c.selectedServerId, flat = q.isNotEmpty())
+    // Recommended countries (the panel's flag, or the automatic choice) carry a tag and come first.
+    val autoId = c.recommendedServer?.id
+    val recommendedOf: (LocationEntry) -> Boolean = { entry ->
+        when (entry) {
+            is LocationEntry.Single -> entry.server.recommended || entry.server.id == autoId
+            is LocationEntry.Group -> entry.servers.any { it.recommended || it.id == autoId }
+        }
+    }
+    val entries = if (q.isEmpty()) grouped.sortedBy { if (recommendedOf(it)) 0 else 1 } else grouped
+    val pills = buildList {
+        add("all")
+        if (advanced) categories.drop(1).filter { it in PrimaryCategories }.forEach { if (it == filter || c.servers.any { s -> s.inCategory(it) }) add(it) }
+        if (allWhitelist.isNotEmpty() || filter == FILTER_WHITELIST) add(FILTER_WHITELIST)
+        if (advanced && (c.routes.isNotEmpty() || filter == FILTER_MULTIHOP)) add(FILTER_MULTIHOP)
+        if (advanced) categories.drop(1).filterNot { it in PrimaryCategories }.forEach { if (it == filter || c.servers.any { s -> s.inCategory(it) }) add(it) }
+    }
     val openedAt = remember { SystemClock.uptimeMillis() }
     val still = rememberStill()
     val quick = quickListsOf(c)
@@ -301,22 +313,16 @@ fun LocationsTab(c: ColituController, onOpenPlan: () -> Unit) {
     val content: LazyListScope.() -> Unit = {
         item(key = "title", contentType = "title") {
             Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Long translations shrink instead of being cut off.
-                    BasicText(
-                        loc["locations.title"],
-                        Modifier.weight(1f),
-                        style = ColituText.h1,
-                        maxLines = 1,
-                        softWrap = false,
-                        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 30.sp),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    FastestButton(c)
-                }
-                Spacer(Modifier.height(6.dp))
-                CText(loc["locations.tagline"], ColituText.muted)
-                Spacer(Modifier.height(20.dp))
+                // Long translations shrink instead of being cut off.
+                BasicText(
+                    loc["locations.title"],
+                    Modifier.fillMaxWidth(),
+                    style = ColituText.h1,
+                    maxLines = 1,
+                    softWrap = false,
+                    autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 30.sp),
+                )
+                Spacer(Modifier.height(16.dp))
             }
         }
         item(key = "search", contentType = "search") {
@@ -338,78 +344,74 @@ fun LocationsTab(c: ColituController, onOpenPlan: () -> Unit) {
                 }),
             )
         }
-        // Favourites and recently used servers (this device only), while nothing is searched.
-        if (q.isEmpty()) {
-            val quickKeys = Keys()
-            if (quick.favorites.isNotEmpty()) {
-                item(key = "sec-fav", contentType = "section") {
-                    Column {
-                        Spacer(Modifier.height(18.dp))
-                        SectionHeader(loc["quick.favorites"])
+        if (pills.size > 1) item(key = "chips", contentType = "chips") {
+            Column {
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    pills.forEach { value ->
+                        FilterChip(filterLabel(value), filterIcon(value), filter == value) { chosenFilter = value }
+                        Spacer(Modifier.width(8.dp))
                     }
-                }
-                quick.favorites.forEach { server ->
-                    // A favourite stays when it is unreachable, dimmed.
-                    item(key = quickKeys.of("fav-" + server.id), contentType = "server") { QuickRow(c, server, dimmed = server.id in hidden) }
-                }
-            }
-            if (quick.recent.isNotEmpty()) {
-                item(key = "sec-recent", contentType = "section") {
-                    Column {
-                        Spacer(Modifier.height(if (quick.favorites.isEmpty()) 18.dp else 2.dp))
-                        SectionHeader(loc["quick.recent"])
-                    }
-                }
-                quick.recent.forEach { server ->
-                    item(key = quickKeys.of("rec-" + server.id), contentType = "server") { QuickRow(c, server) }
                 }
             }
         }
-        item(key = "chips", contentType = "chips") {
-            if (advanced) {
-                Column {
-                    Spacer(Modifier.height(14.dp))
-                    Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        categories.forEach { value ->
-                            if (value == "all" || value == filter || c.servers.any { it.inCategory(value) }) {
-                                FilterChip(
-                                    if (value == "all") loc["locations.all"] else loc["cat.$value"],
-                                    categoryIcon(value),
-                                    filter == value,
-                                ) { chosenFilter = value }
-                                Spacer(Modifier.width(10.dp))
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(26.dp))
-                }
-            } else {
-                Spacer(Modifier.height(26.dp))
+        item(key = "auto", contentType = "auto") {
+            Column {
+                Spacer(Modifier.height(16.dp))
+                AutoCard(c)
+            }
+        }
+        // Favourites and recently used servers (this device only), while nothing is searched.
+        if (q.isEmpty()) {
+            if (quick.favorites.isNotEmpty()) item(key = "fav", contentType = "pills") {
+                // A favourite stays when it is unreachable, dimmed.
+                QuickPillRow(c, loc["quick.favorites"], quick.favorites, hidden)
+            }
+            if (quick.recent.isNotEmpty()) item(key = "recent", contentType = "pills") {
+                QuickPillRow(c, loc["quick.recent"], quick.recent, emptySet())
             }
         }
         if (!c.planActive && (!PLAY_POLICY || ColituStore.playBilling)) item(key = "promo", contentType = "promo") {
             Column {
-                ColituPanel(padding = CardPadding, radius = CardRadius, onClick = onOpenPlan) {
+                Spacer(Modifier.height(18.dp))
+                ColituPanel(padding = PaddingValues(14.dp), radius = GroupRadius, onClick = onOpenPlan) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        ColituRoundIcon(ColituIcons.Globe, size = FlagSize, accent = true)
-                        Spacer(Modifier.width(FlagGap))
+                        ColituRoundIcon(ColituIcons.Globe, size = 40.dp)
+                        Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            CText(loc["locations.promo"], ColituText.label)
+                            CText(loc["locations.promo"], ColituText.label, maxLines = 2)
                             Spacer(Modifier.height(2.dp))
-                            CText(loc["locations.promoSub"], ColituText.small)
+                            CText(loc["locations.promoSub"], ColituText.small, maxLines = 2)
                         }
                         Spacer(Modifier.width(10.dp))
                         ColituIcon(ColituIcons.ChevronRight, ColituColors.muted, 16.dp)
                     }
                 }
-                Spacer(Modifier.height(26.dp))
             }
         }
+        item(key = "sec-list", contentType = "section") {
+            Column {
+                Spacer(Modifier.height(22.dp))
+                SectionHeader(
+                    when (filter) {
+                        FILTER_WHITELIST -> loc["transport.vless-ws"]
+                        FILTER_MULTIHOP -> loc["multihop.section"]
+                        else -> loc["locations.allServers"]
+                    },
+                ) {
+                    if (advanced && filter != FILTER_WHITELIST) SortButton(sort) { chosenSort = it }
+                }
+                if (filter == FILTER_MULTIHOP) {
+                    CText(loc["multihop.filterHint"], ColituText.small, Modifier.padding(start = 4.dp, end = 4.dp, bottom = 10.dp), maxLines = 2)
+                }
+            }
+        }
+        val total = whitelistRows.size + entries.size + routeItems.size
         when {
             c.servers.isEmpty() && c.routes.isEmpty() -> item(key = "empty", contentType = "empty") {
                 EmptyText(if (c.planRequired) loc["plan.noneHint"] else loc["server.none"])
             }
-            items.isEmpty() && routeItems.isEmpty() -> item(key = "empty", contentType = "empty") {
+            total == 0 -> item(key = "empty", contentType = "empty") {
                 EmptyText(if (filter != "all" && q.isEmpty()) loc["cat.empty"] else loc["locations.empty"])
             }
             else -> {
@@ -417,58 +419,26 @@ fun LocationsTab(c: ColituController, onOpenPlan: () -> Unit) {
                 var row = 0
                 whitelistRows.forEach { server ->
                     val index = row++
-                    item(key = keys.of("wl-" + server.id), contentType = "server") {
-                        WhitelistCard(c, server, Modifier.rowReveal(index, openedAt))
+                    item(key = keys.of("wl-" + server.id), contentType = "whitelist") {
+                        WhitelistRow(c, server, Modifier.rowReveal(index, openedAt).groupSegment(index == 0, index == total - 1))
                     }
                 }
-                if (items.isNotEmpty()) {
-                    item(key = "sec-first", contentType = "section") {
-                        SectionHeader(if (recommended.isNotEmpty()) loc["locations.recommended"] else loc["locations.allServers"]) {
-                            if (advanced) SortButton(sort) { chosenSort = it }
+                entries.forEach { entry ->
+                    val index = row++
+                    val tagged = q.isEmpty() && recommendedOf(entry)
+                    when (entry) {
+                        is LocationEntry.Single -> item(key = keys.of("s-" + entry.server.id), contentType = "server") {
+                            ServerRow(c, entry.server, tagged, Modifier.rowReveal(index, openedAt).groupSegment(index == 0, index == total - 1))
                         }
-                    }
-                    recommended.forEach { server ->
-                        val index = row++
-                        item(key = keys.of("s-" + server.id), contentType = "server") {
-                            ServerCard(c, server, recommended = true, Modifier.rowReveal(index, openedAt))
-                        }
-                    }
-                    if (recommended.isNotEmpty() && rest.isNotEmpty()) {
-                        item(key = "sec-all", contentType = "section") {
-                            Column {
-                                Spacer(Modifier.height(14.dp))
-                                SectionHeader(loc["locations.allServers"])
-                            }
-                        }
-                    }
-                    restEntries.forEach { entry ->
-                        val index = row++
-                        when (entry) {
-                            is LocationEntry.Single -> item(key = keys.of("s-" + entry.server.id), contentType = "server") {
-                                ServerCard(c, entry.server, recommended = false, Modifier.rowReveal(index, openedAt))
-                            }
-                            is LocationEntry.Group -> item(key = keys.of("g-" + entry.countryCode), contentType = "group") {
-                                CountryGroup(c, entry, Modifier.rowReveal(index, openedAt))
-                            }
+                        is LocationEntry.Group -> item(key = keys.of("g-" + entry.countryCode), contentType = "group") {
+                            CountryRow(c, entry, tagged, Modifier.rowReveal(index, openedAt).groupSegment(index == 0, index == total - 1))
                         }
                     }
                 }
-                if (routeItems.isNotEmpty()) {
-                    item(key = "sec-hop", contentType = "section") {
-                        Column {
-                            Spacer(Modifier.height(14.dp))
-                            SectionHeader(loc["multihop.section"]) {
-                                if (items.isEmpty()) SortButton(sort) { chosenSort = it }
-                            }
-                            CText(loc["multihop.sectionHint"], ColituText.small, Modifier.padding(start = 4.dp, top = 6.dp, end = 4.dp))
-                            Spacer(Modifier.height(6.dp))
-                        }
-                    }
-                    routeItems.forEach { route ->
-                        val index = row++
-                        item(key = keys.of("r-" + route.id), contentType = "route") {
-                            RouteCard(c, route, Modifier.rowReveal(index, openedAt))
-                        }
+                routeItems.forEach { route ->
+                    val index = row++
+                    item(key = keys.of("r-" + route.id), contentType = "route") {
+                        RouteRow(c, route, Modifier.rowReveal(index, openedAt).groupSegment(index == 0, index == total - 1))
                     }
                 }
             }
@@ -499,17 +469,24 @@ fun LocationsTab(c: ColituController, onOpenPlan: () -> Unit) {
     }
 }
 
-/**
- * The automatic choice (the first of ColituServerRanking, exactly what
- * "Fastest server" connects to); when it is filtered out, the three fastest.
- */
-private fun recommended(c: ColituController, items: List<ColituServer>): List<ColituServer> {
-    c.recommendedServer?.let { best -> items.firstOrNull { it.id == best.id } }?.let { return listOf(it) }
-    val fastest = items.filter { it.isAvailable && c.pingOf(it) != null }
-        .sortedBy { c.pingOf(it) }
-        .take(3)
-        .toSet()
-    return items.filter { it in fastest }
+/** Filter pills that are not panel categories. */
+private const val FILTER_WHITELIST = "whitelist"
+private const val FILTER_MULTIHOP = "multihop"
+
+/** Categories shown before Whitelist and Multihop; the rest follow them. */
+private val PrimaryCategories = setOf("ai", "streaming")
+
+private fun filterLabel(value: String): String = when (value) {
+    "all" -> ColituLoc["locations.all"]
+    FILTER_WHITELIST -> ColituLoc["transport.vless-ws"]
+    FILTER_MULTIHOP -> ColituLoc["multihop.section"]
+    else -> ColituLoc["cat.$value"]
+}
+
+private fun filterIcon(value: String): ImageVector = when (value) {
+    FILTER_WHITELIST -> ColituIcons.ShieldCheck
+    FILTER_MULTIHOP -> ColituIcons.Route
+    else -> categoryIcon(value)
 }
 
 /** Favourites and recently used servers that are still in the list (a removed server never shows). */
@@ -523,11 +500,6 @@ internal fun quickListsOf(c: ColituController): QuickLists {
     val recent = ColituQuickServers.recentWithoutFavorites(ColituQuickServers.resolve(ColituQuickServers.recentIds, pool), favorites)
         .filterNot { it.id in hidden }
     return QuickLists(favorites, recent)
-}
-
-@Composable
-private fun QuickRow(c: ColituController, server: ColituServer, dimmed: Boolean = false) {
-    if (server.route != null) RouteCard(c, server, Modifier, dimmed) else ServerCard(c, server, recommended = false, Modifier, dimmed)
 }
 
 // ── Motion helpers ─────────────────────────────────────────────────────────
@@ -547,10 +519,8 @@ private fun Modifier.rowReveal(index: Int, openedAt: Long): Modifier {
         delay(StaggerStepMs.toLong() * minOf(index, StaggerRows))
         progress.animateTo(1f, tween(250, easing = EaseOutCubic))
     }
-    return graphicsLayer {
-        alpha = progress.value
-        translationY = 10.dp.toPx() * (1 - progress.value)
-    }
+    // Fade only: the rows are pieces of one card, a lift would break its edge.
+    return graphicsLayer { alpha = progress.value }
 }
 
 /** Shrinks to 0.98 while pressed and springs back on release; a TV-focused card grows a little. */
@@ -589,48 +559,50 @@ private fun Modifier.press(onClick: (() -> Unit)?, radius: Dp = CardRadius, role
         .clickable(interactionSource = interaction, indication = null, role = role, onClick = onClick)
 }
 
-private enum class Edge { Plain, Recommended, Selected }
-
-/** Border colour and width that move to the new state (220 ms). */
-@Composable
-private fun animatedEdge(edge: Edge): Pair<Color, Dp> {
-    val still = LocalStill.current
-    val color by animateColorAsState(
-        when (edge) {
-            Edge.Selected -> SelectedBorder
-            Edge.Recommended -> RecommendedBorder
-            Edge.Plain -> ColituColors.line
-        },
-        if (still) snap() else tween(BorderMs, easing = EaseOutCubic),
-        label = "edge",
+/**
+ * One piece of the single server card: rows are separate lazy items, so each draws its part of
+ * the card (rounded only at the first and last row, the hairline edge on the sides, a hairline
+ * under the row before it). Together they read as one dark card, like ColituGroup.
+ */
+private fun Modifier.groupSegment(first: Boolean, last: Boolean): Modifier {
+    val r = GroupRadius
+    val shape = RoundedCornerShape(
+        topStart = if (first) r else 0.dp,
+        topEnd = if (first) r else 0.dp,
+        bottomStart = if (last) r else 0.dp,
+        bottomEnd = if (last) r else 0.dp,
     )
-    val width by animateDpAsState(
-        if (edge == Edge.Selected) 1.5.dp else 1.dp,
-        if (still) snap() else tween(BorderMs, easing = EaseOutCubic),
-        label = "edgeWidth",
-    )
-    return color to width
+    return this
+        .clip(shape)
+        .background(ColituColors.surface)
+        .drawWithContent {
+            drawContent()
+            val stroke = 1.dp.toPx()
+            val radius = r.toPx()
+            // A rounded outline that runs past the open ends; the clip keeps only this row's part.
+            val top = if (first) stroke / 2 else -radius * 2
+            val bottom = if (last) size.height - stroke / 2 else size.height + radius * 2
+            drawRoundRect(
+                ColituColors.line,
+                topLeft = Offset(stroke / 2, top),
+                size = Size(size.width - stroke, bottom - top),
+                cornerRadius = CornerRadius(radius - stroke / 2),
+                style = Stroke(stroke),
+            )
+            if (!first) drawLine(ColituColors.line, Offset(DividerIndent.toPx(), stroke / 2), Offset(size.width, stroke / 2), stroke)
+        }
 }
 
-/** The row card: dark surface, 24 radius, a hairline that turns violet (animated) when chosen. */
+/** Tap target for a row inside the card: a soft fill while pressed (no scale) and the TV focus ring. */
 @Composable
-private fun RowCard(
-    modifier: Modifier,
-    edge: Edge,
-    padding: PaddingValues = CardPadding,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val shape = RoundedCornerShape(CardRadius)
-    val (color, width) = animatedEdge(edge)
-    Column(
-        modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(ColituColors.surface)
-            .border(width, color, shape)
-            .padding(padding),
-        content = content,
-    )
+private fun Modifier.rowPress(onClick: (() -> Unit)?): Modifier {
+    if (onClick == null) return this
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    return this
+        .then(if (pressed) Modifier.background(ColituColors.glass10) else Modifier)
+        .rowFocus(interaction)
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
 }
 
 // ── Header controls ────────────────────────────────────────────────────────
@@ -654,36 +626,123 @@ private fun SectionHeader(title: String, trailing: (@Composable () -> Unit)? = n
     }
 }
 
-/** "Fastest server" in the title row: picks the server automatically. */
+/**
+ * The fixed "⚡ Auto-select" card above the list: the fastest server, picked automatically.
+ * Its line says where that is now and how good the path is ("● Finland · 28 ms").
+ */
 @Composable
-private fun FastestButton(c: ColituController) {
+private fun AutoCard(c: ColituController) {
+    val loc = ColituLoc
     val active = c.connectsAutomatically
-    val shape = RoundedCornerShape(50)
+    val pick = c.recommendedServer
+    val ms = pick?.let { c.pingOf(it) }
+    val line = listOfNotNull(loc["locations.fastest"], pick?.let { c.titleOf(it) }, ms?.let { "$it ${ColituLoc["unit.ms"]}" }).joinToString(" · ")
+    val shape = RoundedCornerShape(GroupRadius)
     val still = LocalStill.current
     val edge by animateColorAsState(
-        if (active) SelectedBorder else ColituColors.lineStrong,
+        if (active) SelectedBorder else ColituColors.line,
         if (still) snap() else tween(BorderMs, easing = EaseOutCubic),
-        label = "fastestEdge",
+        label = "autoEdge",
     )
     Row(
         Modifier
-            .press({ c.selectAuto() }, radius = 22.dp)
-            .height(44.dp)
+            .semantics { selected = active }
+            .press({ c.selectAuto() }, radius = GroupRadius)
+            .fillMaxWidth()
             .clip(shape)
-            .background(ColituColors.surface)
+            .background(if (active) SelectedFill else ColituColors.surface)
             .border(if (active) 1.5.dp else 1.dp, edge, shape)
-            .padding(start = 14.dp, end = 12.dp),
+            .heightIn(min = 64.dp)
+            .padding(start = 12.dp, top = 10.dp, end = 14.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ColituIcon(ColituIcons.Bolt, ColituColors.violet, 18.dp)
-        Spacer(Modifier.width(6.dp))
-        CText(ColituLoc["locations.fastest"], ColituText.label, size = 14.sp, maxLines = 1)
-        Spacer(Modifier.width(4.dp))
+        ColituRoundIcon(ColituIcons.Bolt, size = 40.dp, accent = true)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            NameLine(loc["locations.auto"])
+            Spacer(Modifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(pingColor(ms) ?: ColituColors.dim))
+                Spacer(Modifier.width(7.dp))
+                BasicText(line, style = SubStyle.copy(fontSize = 13.sp, fontFeatureSettings = "tnum"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
         ColituIcon(
             if (active) ColituIcons.Check else ColituIcons.ChevronRight,
             if (active) ColituColors.lilac else ColituColors.muted,
-            14.dp,
+            16.dp,
         )
+    }
+}
+
+/** A titled row of small server pills (favourites or recent) that scrolls sideways. */
+@Composable
+private fun QuickPillRow(c: ColituController, title: String, servers: List<ColituServer>, dimmedIds: Set<String>) {
+    Column {
+        Spacer(Modifier.height(18.dp))
+        SectionHeader(title)
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            servers.forEach { server ->
+                androidx.compose.runtime.key(server.id) { 
+                    val dimmed = server.id in dimmedIds
+                    // Hidden from the list below, so its star is out of reach there: remove it here.
+                    QuickPill(c, server, dimmed, onRemove = if (dimmed) ({ ColituQuickServers.toggleFavorite(server.id) }) else null)
+                }
+            }
+        }
+    }
+}
+
+/** "[flag] Варшава · 52 ms": one tap does what tapping the server in the list does. */
+@Composable
+private fun QuickPill(c: ColituController, server: ColituServer, dimmed: Boolean, onRemove: (() -> Unit)? = null) {
+    val loc = ColituLoc
+    val shape = RoundedCornerShape(50)
+    val chosen = !c.autoSelection && c.selectedServerId == server.id && c.whitelistRowId == null
+    val selectable = server.route != null || server.isAvailable
+    val city = ColituServerNames.city(server.city)
+    val label = when {
+        server.route != null -> routeName(server)
+        city.isNotBlank() -> city
+        else -> c.titleOf(server)
+    }
+    val full = if (server.route == null && city.isNotBlank() && city != c.titleOf(server)) "${c.titleOf(server)}, $city" else label
+    val ms = if (selectable) c.pingOf(server) else null
+    Row(
+        Modifier
+            .semantics {
+                contentDescription = loc.format("quick.pick", "server" to full)
+                selected = chosen
+            }
+            .press(if (selectable) ({ c.selectServer(server) }) else null, radius = 20.dp)
+            .alpha(if (selectable && !dimmed) 1f else 0.5f)
+            .heightIn(min = 40.dp)
+            .clip(shape)
+            .background(if (chosen) SelectedFill else ColituColors.surface)
+            .border(if (chosen) 1.5.dp else 1.dp, if (chosen) SelectedBorder else ColituColors.line, shape)
+            .padding(start = 6.dp, top = 6.dp, end = 14.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (server.route != null) {
+            ColituFlag(server.route.entry.country, 18.dp)
+            Spacer(Modifier.width(2.dp))
+            ColituFlag(server.route.exit.country, 18.dp)
+        } else {
+            ColituFlag(server.countryCode, 22.dp)
+        }
+        Spacer(Modifier.width(8.dp))
+        BasicText(label, style = NameStyle.copy(fontSize = 14.sp, lineHeight = 18.sp), maxLines = 1)
+        if (ms != null) {
+            BasicText(" · ", style = SubStyle.copy(fontSize = 13.sp), maxLines = 1)
+            BasicText("$ms ${ColituLoc["unit.ms"]}", style = SubStyle.copy(fontSize = 13.sp, color = pingColor(ms) ?: ColituColors.muted, fontFeatureSettings = "tnum"), maxLines = 1)
+        }
+        if (onRemove != null) {
+            Spacer(Modifier.width(6.dp))
+            Box(Modifier.size(28.dp).press(onRemove, radius = 14.dp), contentAlignment = Alignment.Center) {
+                ColituIcon(ColituIcons.XMark, ColituColors.muted, 12.dp, description = loc["quick.remove"])
+            }
+        }
     }
 }
 
@@ -776,84 +835,80 @@ private fun SortButton(sort: SortBy, onChange: (SortBy) -> Unit) {
 
 // ── Rows ───────────────────────────────────────────────────────────────────
 
-/** Flag, title (with at most one small badge) and one muted line; [trailing] sits on the right. */
+/** Flag size in the list: small enough that a country name never wraps. */
+private val RowFlag = 28.dp
+private val RowFlagGap = 12.dp
+private val RowStart = 14.dp
+
+/** Hairlines start at the text column, as in [com.v2ray.ang.colitu.design.ColituGroupDivider]. */
+private val DividerIndent = RowStart + RowFlag + RowFlagGap
+
+private val GroupRadius = ColituRadius.md
+
+/** Fill of the chosen or connected row inside the card. */
+private val SelectedFill = Color(0x1A9F8CFF)
+
+/** One line: the country, never wrapped; long names shrink a little, then end in "…". */
 @Composable
-private fun RowBody(
+private fun NameLine(text: String, modifier: Modifier = Modifier, size: Float = 16f) {
+    BasicText(
+        text,
+        modifier,
+        style = NameStyle.copy(fontSize = size.sp, lineHeight = (size + 4).sp),
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = (size - 3).sp, maxFontSize = size.sp),
+    )
+}
+
+/** The common row: flag, name and one muted line, then [trailing] (ping, star). */
+@Composable
+private fun ListRow(
+    modifier: Modifier,
+    active: Boolean,
+    enabled: Boolean,
+    onClick: (() -> Unit)?,
     leading: @Composable () -> Unit,
     title: String,
     subtitle: String,
     connected: Boolean,
     badge: (@Composable () -> Unit)? = null,
-    titleMaxLines: Int = 2,
-    /** Shown instead of [title] when a word of it would not fit on a line ("RU → NL" for a route). */
-    compactTitle: String? = null,
-    ping: (@Composable () -> Unit)? = null,
-    beforePing: (@Composable () -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit,
 ) {
-    // Large text: the ping moves under the name so the name keeps its width and never breaks mid-word.
-    val pingBelow = ping != null && largeText()
     Row(
-        Modifier.fillMaxWidth().heightIn(min = RowMinHeight - CardPaddingVertical * 2),
+        modifier
+            .fillMaxWidth()
+            .semantics { selected = active }
+            .then(if (active) Modifier.background(SelectedFill) else Modifier)
+            .rowPress(onClick)
+            .alpha(if (enabled) 1f else 0.5f)
+            .heightIn(min = 60.dp)
+            .padding(start = RowStart, top = 8.dp, end = 2.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         leading()
-        Spacer(Modifier.width(FlagGap))
+        Spacer(Modifier.width(RowFlagGap))
         Column(Modifier.weight(1f)) {
-            // Two lines before an ellipsis: "Birleşik Krallık" on a 360 dp phone. The badge sits on
-            // the second line: next to the name, with the ping and the star, it left the name too
-            // narrow on a 360 dp phone ("Swede" / "n" on the connected card).
-            if (compactTitle == null) {
-                BasicText(title, style = NameStyle, maxLines = titleMaxLines, overflow = TextOverflow.Ellipsis)
-            } else {
-                FittingTitle(title, compactTitle, titleMaxLines)
+            NameLine(title)
+            if (connected || subtitle.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                SubLine(subtitle, connected, null)
             }
-            if (connected || subtitle.isNotEmpty() || badge != null) {
-                Spacer(Modifier.height(3.dp))
-                SubLine(subtitle, connected, badge)
-            }
-            if (pingBelow) {
+            // The badge gets its own short line, so neither the name nor the city line is ever cut.
+            if (badge != null && !connected) {
                 Spacer(Modifier.height(4.dp))
-                ping!!()
+                badge()
             }
         }
-        Spacer(Modifier.width(12.dp))
-        beforePing?.invoke()
-        if (ping != null && !pingBelow) ping()
+        Spacer(Modifier.width(8.dp))
         trailing()
     }
 }
 
-/**
- * [full] when every word of it fits on a line and the whole fits in [maxLines] (breaks only
- * between words), else [compact]: a name is never cut inside a word or down to "Росси…".
- */
-@Composable
-private fun FittingTitle(full: String, compact: String, maxLines: Int) {
-    val measurer = rememberTextMeasurer()
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val width = constraints.maxWidth
-        val fits = remember(full, width, measurer) { wordsFit(measurer, full, width, maxLines) }
-        BasicText(if (fits) full else compact, style = NameStyle, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-private fun wordsFit(measurer: androidx.compose.ui.text.TextMeasurer, text: String, width: Int, maxLines: Int): Boolean {
-    if (text.split(' ').any { it.isNotEmpty() && measurer.measure(it, NameStyle).size.width > width }) return false
-    val layout = measurer.measure(
-        text,
-        NameStyle,
-        maxLines = maxLines,
-        constraints = androidx.compose.ui.unit.Constraints(maxWidth = width),
-    )
-    return !layout.hasVisualOverflow
-}
-
-/** The muted second line; "Connected" in violet goes first when it applies, the badge last. */
+/** The muted second line; "Connected" in violet goes first when it applies, the badge last (never cut). */
 @Composable
 private fun SubLine(text: String, connected: Boolean, badge: (@Composable () -> Unit)? = null) {
-    // "Connected" with the city or a badge does not fit next to the ping and the star on a 360 dp
-    // phone: the connected card shows only "Connected" then (Home shows the city).
     val city = if (connected && badge != null) "" else text
     val shownBadge = if (connected) null else badge
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -862,11 +917,11 @@ private fun SubLine(text: String, connected: Boolean, badge: (@Composable () -> 
             if (city.isNotEmpty()) BasicText(" · ", style = SubStyle, maxLines = 1)
         }
         if (city.isNotEmpty()) {
-            // Next to a badge one line with an ellipsis: two lines broke "Stockholm" mid-word.
-            BasicText(city, Modifier.weight(1f, fill = false), style = SubStyle, maxLines = if (badge != null) 1 else 2, overflow = TextOverflow.Ellipsis)
+            // Weighted, so it is measured after the badge: the badge keeps its full width.
+            BasicText(city, Modifier.weight(1f, fill = false), style = SubStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (shownBadge != null) {
-            if (city.isNotEmpty()) Spacer(Modifier.width(8.dp))
+            if (city.isNotEmpty() || connected) Spacer(Modifier.width(8.dp))
             shownBadge()
         }
     }
@@ -877,8 +932,9 @@ private fun Offline() {
     CText(ColituLoc["server.offline"], ColituText.small, maxLines = 1)
 }
 
+/** A country with one server. */
 @Composable
-private fun ServerCard(c: ColituController, server: ColituServer, recommended: Boolean, modifier: Modifier, dimmed: Boolean = false) {
+private fun ServerRow(c: ColituController, server: ColituServer, recommended: Boolean, modifier: Modifier) {
     val loc = ColituLoc
     val selected = c.isNormalSelection(server.id)
     val connected = c.connected && c.connectedServerId == server.id && !(c.transport in ColituWhitelistRow.PROTOCOLS && c.whitelistRowId == server.id)
@@ -888,32 +944,25 @@ private fun ServerCard(c: ColituController, server: ColituServer, recommended: B
         ?: ColituServerNames.displayName(server.displayName, countryCode = server.countryCode)
     val city = ColituServerNames.city(server.city)
     val subtitle = if (city.isNotEmpty() && !city.equals(country, ignoreCase = true)) city else ""
-    Column(modifier.padding(bottom = CardGap)) {
-        RowCard(
-            Modifier.alpha(if (selectable && !dimmed) 1f else 0.5f).press(if (selectable) ({ c.selectServer(server) }) else null),
-            edge = when {
-                selected || connected -> Edge.Selected
-                recommended -> Edge.Recommended
-                else -> Edge.Plain
-            },
-        ) {
-            RowBody(
-                leading = { ColituFlag(server.countryCode, FlagSize) },
-                title = country,
-                subtitle = subtitle,
-                connected = connected,
-                badge = badgeFor(server),
-                ping = { if (selectable) Ping(c.pingOf(server), unreachable(c, server)) else Offline() },
-            ) {
-                FavoriteButton(server.id)
-            }
-        }
+    ListRow(
+        modifier,
+        active = selected || connected,
+        enabled = selectable,
+        onClick = if (selectable) ({ c.selectServer(server) }) else null,
+        leading = { ColituFlag(server.countryCode, RowFlag) },
+        title = country,
+        subtitle = subtitle,
+        connected = connected,
+        badge = if (recommended) ({ RecommendedBadge() }) else badgeFor(server),
+    ) {
+        if (selectable) Ping(c.pingOf(server), unreachable(c, server)) else Offline()
+        FavoriteButton(server.id)
     }
 }
 
 /** The virtual "Whitelist" row (RU): the node's own flag and no ping; picking it connects with vless-ws only. */
 @Composable
-private fun WhitelistCard(c: ColituController, server: ColituServer, modifier: Modifier) {
+private fun WhitelistRow(c: ColituController, server: ColituServer, modifier: Modifier) {
     val loc = ColituLoc
     val selected = !c.autoSelection && c.whitelistRowId == server.id
     val connected = c.connected && c.connectedServerId == server.id && c.transport in ColituWhitelistRow.PROTOCOLS && c.whitelistRowId == server.id
@@ -924,21 +973,168 @@ private fun WhitelistCard(c: ColituController, server: ColituServer, modifier: M
         ?: ColituServerNames.displayName(server.displayName, countryCode = server.countryCode)
     val city = ColituServerNames.city(server.city)
     val where = if (city.isNotEmpty() && !city.equals(country, ignoreCase = true)) "$country, $city" else country
-    Column(modifier.padding(bottom = CardGap)) {
-        RowCard(
-            Modifier.press({ c.selectWhitelistRow(server) }),
-            edge = if (selected || connected) Edge.Selected else Edge.Recommended,
+    ListRow(
+        modifier,
+        active = selected || connected,
+        enabled = true,
+        onClick = { c.selectWhitelistRow(server) },
+        leading = { ColituFlag(server.countryCode, RowFlag) },
+        title = loc["transport.vless-ws"],
+        subtitle = where,
+        connected = connected,
+    ) {
+        WhitelistInfoButton { info = true }
+    }
+}
+
+/**
+ * A country with several servers: the row (flag, country, how many locations, best ping, a
+ * thin chevron) opens and closes the city rows under it, inside the same card. Both the row
+ * and the cities are ordinary focusable targets, so a TV remote opens it with OK and walks
+ * into the cities with Down.
+ */
+@Composable
+private fun CountryRow(c: ColituController, group: LocationEntry.Group, recommended: Boolean, modifier: Modifier) {
+    val loc = ColituLoc
+    val still = LocalStill.current
+    var expanded by rememberSaveable { mutableStateOf(group.expandedByDefault) }
+    val name = loc.countryName(group.countryCode).takeIf { it.isNotBlank() }
+        ?: ColituServerNames.displayName(group.servers.first().displayName, countryCode = group.countryCode)
+    val hasSelected = group.servers.any { c.isNormalSelection(it.id) }
+    val hasConnected = c.connected && group.servers.any { it.id == c.connectedServerId }
+    val best = bestPing(group.servers) { c.pingOf(it) }
+    val anyOnline = group.servers.any { it.isAvailable }
+    val turn by animateFloatAsState(
+        if (expanded) 180f else 0f,
+        if (still) snap() else tween(ExpandMs, easing = EaseOutCubic),
+        label = "chevron",
+    )
+    Column(modifier.fillMaxWidth()) {
+        ListRow(
+            Modifier,
+            // Open, the chosen city carries the fill instead of the country.
+            active = !expanded && (hasSelected || hasConnected),
+            enabled = anyOnline,
+            onClick = { expanded = !expanded },
+            leading = { ColituFlag(group.countryCode, RowFlag) },
+            title = name,
+            subtitle = loc.count("locationCount", group.servers.size),
+            connected = !expanded && hasConnected,
+            badge = if (recommended) ({ RecommendedBadge() }) else null,
         ) {
-            RowBody(
-                leading = { ColituFlag(server.countryCode, FlagSize) },
-                title = loc["transport.vless-ws"],
-                subtitle = where,
-                connected = connected,
-                beforePing = { WhitelistInfoButton { info = true } },
-            ) {}
+            if (anyOnline) Ping(best, group.servers.filter { it.isAvailable }.all { unreachable(c, it) }) else Offline()
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                ColituIcon(ColituIcons.ChevronDown, ColituColors.muted, 16.dp, Modifier.graphicsLayer { rotationZ = turn })
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = if (still) EnterTransition.None
+            else expandVertically(tween(ExpandMs, easing = EaseOutCubic), expandFrom = Alignment.Top) + fadeIn(tween(ExpandMs, easing = EaseOutCubic)),
+            exit = if (still) ExitTransition.None
+            else shrinkVertically(tween(ExpandMs, easing = EaseInCubic), shrinkTowards = Alignment.Top) + fadeOut(tween(ExpandMs, easing = EaseInCubic)),
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                group.servers.forEach { server ->
+                    androidx.compose.runtime.key(server.id) {
+                        Box(Modifier.padding(start = DividerIndent).fillMaxWidth().height(1.dp).background(ColituColors.line))
+                        CityRow(c, server)
+                    }
+                }
+            }
         }
     }
 }
+
+/**
+ * One city inside an open country: city, up to three small service tags (only those that
+ * fit), ping, a check when it is the chosen one, and the star. Tapping selects it.
+ */
+@Composable
+private fun CityRow(c: ColituController, server: ColituServer) {
+    val loc = ColituLoc
+    val still = LocalStill.current
+    val selected = c.isNormalSelection(server.id)
+    val connected = c.connected && c.connectedServerId == server.id
+    val active = selected || connected
+    val selectable = server.isAvailable
+    val label = ColituServerNames.city(server.city)
+        .ifEmpty { ColituServerNames.displayName(server.displayName, countryCode = server.countryCode) }
+    val tags = tagsOf(server)
+    val checkAlpha by animateFloatAsState(
+        if (active) 1f else 0f,
+        if (still) snap() else tween(BorderMs, easing = EaseOutCubic),
+        label = "cityCheck",
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .semantics { this.selected = active }
+            .then(if (active) Modifier.background(SelectedFill) else Modifier)
+            .rowPress(if (selectable) ({ c.selectServer(server) }) else null)
+            .alpha(if (selectable) 1f else 0.5f)
+            .heightIn(min = 54.dp)
+            .padding(start = DividerIndent, top = 6.dp, end = 2.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                NameLine(label, Modifier.weight(1f, fill = false), size = 15f)
+                if (connected) {
+                    Spacer(Modifier.width(8.dp))
+                    BasicText(loc["server.connected"], style = ConnectedStyle.copy(fontSize = 12.5.sp), maxLines = 1)
+                } else if (server.recommended) {
+                    Spacer(Modifier.width(8.dp))
+                    RecommendedBadge()
+                }
+            }
+            if (tags.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                TagLine(tags)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        if (selectable) Ping(c.pingOf(server), unreachable(c, server)) else Offline()
+        Spacer(Modifier.width(6.dp))
+        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+            if (checkAlpha > 0f) ColituIcon(ColituIcons.Check, ColituColors.lilac, 17.dp, Modifier.alpha(checkAlpha))
+        }
+        FavoriteButton(server.id)
+    }
+}
+
+/**
+ * A multihop route: the entry and exit flags, "Россия → Швейцария" in the app language and the
+ * ping to the entry (an estimate: the exit adds a hop).
+ */
+@Composable
+private fun RouteRow(c: ColituController, route: ColituServer, modifier: Modifier) {
+    val ends = route.route ?: return
+    val selected = !c.autoSelection && c.selectedServerId == route.id
+    val connected = c.connected && c.connectedServerId == route.id
+    ListRow(
+        modifier,
+        active = selected || connected,
+        enabled = true,
+        onClick = { c.selectServer(route) },
+        leading = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ColituFlag(ends.entry.country, RouteFlag)
+                Spacer(Modifier.width(2.dp))
+                ColituFlag(ends.exit.country, RouteFlag)
+            }
+        },
+        title = routeName(route),
+        subtitle = ColituLoc["multihop.ping.short"],
+        connected = connected,
+    ) {
+        Ping(c.pingOf(route), unreachable(c, route))
+        FavoriteButton(route.id)
+    }
+}
+
+/** Flag size of the two ends of a route row. */
+private val RouteFlag = 20.dp
 
 /** Muted circled "i" on the Whitelist row: opens the explainer; 48 dp target, the tap never reaches the row. */
 @Composable
@@ -1001,10 +1197,6 @@ private fun WhitelistInfoRow(icon: androidx.compose.ui.graphics.vector.ImageVect
         BasicText(styled, Modifier.weight(1f).padding(top = 4.dp), style = ColituText.muted)
     }
 }
-
-/** The system font size is 120 % or more. */
-@Composable
-private fun largeText(): Boolean = LocalDensity.current.fontScale >= 1.2f
 
 /**
  * A ping was tried with the VPN off and failed while the network worked (no entry at all
@@ -1076,206 +1268,6 @@ private fun MiniBadge(mark: @Composable () -> Unit) {
     ) {
         Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) { mark() }
     }
-}
-
-/**
- * A country with several servers: one card whose header (flag, country, how many locations,
- * best ping, a thin chevron) opens and closes the city rows inside it, under a hairline. Both
- * header and cities are ordinary focusable targets, so a TV remote opens the group with OK and
- * walks into the cities with Down.
- */
-@Composable
-private fun CountryGroup(c: ColituController, group: LocationEntry.Group, modifier: Modifier) {
-    val loc = ColituLoc
-    val still = LocalStill.current
-    var expanded by rememberSaveable { mutableStateOf(group.expandedByDefault) }
-    val name = loc.countryName(group.countryCode).takeIf { it.isNotBlank() }
-        ?: ColituServerNames.displayName(group.servers.first().displayName, countryCode = group.countryCode)
-    val hasSelected = group.servers.any { c.isNormalSelection(it.id) }
-    val hasConnected = c.connected && group.servers.any { it.id == c.connectedServerId }
-    val best = bestPing(group.servers) { c.pingOf(it) }
-    val anyOnline = group.servers.any { it.isAvailable }
-    val interaction = remember { MutableInteractionSource() }
-    val turn by animateFloatAsState(
-        if (expanded) 180f else 0f,
-        if (still) snap() else tween(ExpandMs, easing = EaseOutCubic),
-        label = "chevron",
-    )
-    Column(modifier.padding(bottom = CardGap)) {
-        RowCard(
-            // The TV focus ring goes round the whole card, outside its clip.
-            Modifier.pressScale(interaction).focusRing(interaction, CardRadius),
-            // Open, the chosen city carries the outline instead of the card.
-            edge = if (!expanded && (hasSelected || hasConnected)) Edge.Selected else Edge.Plain,
-            padding = PaddingValues(0.dp),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable(interactionSource = interaction, indication = null, role = Role.Button) { expanded = !expanded }
-                    .alpha(if (anyOnline) 1f else 0.5f)
-                    .padding(CardPadding),
-            ) {
-                RowBody(
-                    leading = { ColituFlag(group.countryCode, FlagSize) },
-                    title = name,
-                    subtitle = loc.count("locationCount", group.servers.size),
-                    connected = !expanded && hasConnected,
-                    ping = { if (anyOnline) Ping(best, group.servers.filter { it.isAvailable }.all { unreachable(c, it) }) else Offline() },
-                ) {
-                    Spacer(Modifier.width(12.dp))
-                    ColituIcon(ColituIcons.ChevronDown, ColituColors.muted, 16.dp, Modifier.graphicsLayer { rotationZ = turn })
-                }
-            }
-            AnimatedVisibility(
-                visible = expanded,
-                enter = if (still) EnterTransition.None
-                else expandVertically(tween(ExpandMs, easing = EaseOutCubic), expandFrom = Alignment.Top) + fadeIn(tween(ExpandMs, easing = EaseOutCubic)),
-                exit = if (still) ExitTransition.None
-                else shrinkVertically(tween(ExpandMs, easing = EaseInCubic), shrinkTowards = Alignment.Top) + fadeOut(tween(ExpandMs, easing = EaseInCubic)),
-            ) {
-                Column(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
-                    Box(
-                        Modifier
-                            .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(ColituColors.line),
-                    )
-                    group.servers.forEach { server ->
-                        androidx.compose.runtime.key(server.id) {
-                            Spacer(Modifier.height(4.dp))
-                            CityRow(c, server)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * One city inside an open country card: city, up to three small service tags (only those that
- * fit), ping, and a check when it is the chosen one. Tapping selects it like a single row.
- */
-@Composable
-private fun CityRow(c: ColituController, server: ColituServer) {
-    val loc = ColituLoc
-    val still = LocalStill.current
-    val selected = c.isNormalSelection(server.id)
-    val connected = c.connected && c.connectedServerId == server.id
-    val active = selected || connected
-    val selectable = server.isAvailable
-    val label = ColituServerNames.city(server.city)
-        .ifEmpty { ColituServerNames.displayName(server.displayName, countryCode = server.countryCode) }
-    val tags = tagsOf(server)
-    val large = largeText()
-    val shape = RoundedCornerShape(FieldRadius)
-    val edge by animateColorAsState(
-        if (active) SelectedBorder else Color.Transparent,
-        if (still) snap() else tween(BorderMs, easing = EaseOutCubic),
-        label = "cityEdge",
-    )
-    val checkAlpha by animateFloatAsState(
-        if (active) 1f else 0f,
-        if (still) snap() else tween(BorderMs, easing = EaseOutCubic),
-        label = "cityCheck",
-    )
-    Row(
-        Modifier
-            .alpha(if (selectable) 1f else 0.5f)
-            .press(if (selectable) ({ c.selectServer(server) }) else null, radius = FieldRadius)
-            .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .clip(shape)
-            .border(1.5.dp, edge, shape)
-            .padding(start = 14.dp, top = 4.dp, end = 0.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                BasicText(
-                    label,
-                    Modifier.weight(1f, fill = false),
-                    style = NameStyle.copy(fontSize = 15.5.sp, lineHeight = 19.5.sp),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (connected) {
-                    Spacer(Modifier.width(8.dp))
-                    BasicText(loc["server.connected"], style = ConnectedStyle.copy(fontSize = 12.5.sp), maxLines = 1)
-                } else if (server.recommended) {
-                    Spacer(Modifier.width(8.dp))
-                    RecommendedBadge()
-                }
-            }
-            if (tags.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
-                TagLine(tags)
-            }
-            if (large) {
-                Spacer(Modifier.height(4.dp))
-                if (selectable) Ping(c.pingOf(server), unreachable(c, server)) else Offline()
-            }
-        }
-        Spacer(Modifier.width(10.dp))
-        if (!large) {
-            if (selectable) Ping(c.pingOf(server), unreachable(c, server)) else Offline()
-            Spacer(Modifier.width(8.dp))
-        }
-        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-            if (checkAlpha > 0f) ColituIcon(ColituIcons.Check, ColituColors.lilac, 17.dp, Modifier.alpha(checkAlpha))
-        }
-        FavoriteButton(server.id)
-    }
-}
-
-/**
- * A multihop route: the entry and exit flags, the route name and the ping to the entry (an
- * estimate: the exit adds a hop).
- */
-@Composable
-private fun RouteCard(c: ColituController, route: ColituServer, modifier: Modifier, dimmed: Boolean = false) {
-    val ends = route.route ?: return
-    val selected = !c.autoSelection && c.selectedServerId == route.id
-    val connected = c.connected && c.connectedServerId == route.id
-    Column(modifier.padding(bottom = CardGap)) {
-        RowCard(
-            Modifier.alpha(if (dimmed) 0.5f else 1f).press({ c.selectServer(route) }),
-            edge = if (selected || connected) Edge.Selected else Edge.Plain,
-        ) {
-            RowBody(
-                leading = {
-                    // Two small flags side by side (the name carries the arrow): two 32 dp flags and
-                    // an arrow left "Россия → Нидерланды" too little room on a 360 dp phone.
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ColituFlag(ends.entry.country, RouteFlag)
-                        Spacer(Modifier.width(3.dp))
-                        ColituFlag(ends.exit.country, RouteFlag)
-                    }
-                },
-                title = ColituServerNames.route(route.displayName),
-                // Two lines, broken between words only; when a word does not fit, the country codes.
-                titleMaxLines = 2,
-                compactTitle = routeCodes(ends.entry.country, ends.exit.country) ?: ColituServerNames.route(route.displayName),
-                subtitle = ColituLoc["multihop.ping.short"],
-                connected = connected,
-                ping = { Ping(c.pingOf(route), unreachable(c, route)) },
-            ) {
-                FavoriteButton(route.id)
-            }
-        }
-    }
-}
-
-/** Flag size of the two ends of a route card. */
-private val RouteFlag = 22.dp
-
-/** "RU → NL", or null when a code is missing. */
-private fun routeCodes(entry: String?, exit: String?): String? {
-    val a = entry?.trim()?.uppercase()?.takeIf { it.length == 2 } ?: return null
-    val b = exit?.trim()?.uppercase()?.takeIf { it.length == 2 } ?: return null
-    return "$a → $b"
 }
 
 // ── Tags ───────────────────────────────────────────────────────────────────
@@ -1363,13 +1355,13 @@ private fun TagView(tag: Tag, modifier: Modifier) {
 
 // ── Ping ───────────────────────────────────────────────────────────────────
 
-/** Signal bars and the ping in milliseconds, in calm tones; a new value cross-fades in. */
+/** "● 56 ms": a green, amber or red dot and the number, in calm tones; a new value cross-fades in. */
 @Composable
 private fun Ping(ms: Int?, unreachable: Boolean = false) {
     val still = LocalStill.current
     if (ms == null && unreachable) {
-        // A failed ping says so in words, not only with grey bars.
-        BasicText(ColituLoc["server.unreachable"], style = PingTextStyle, maxLines = 2)
+        // A failed ping says so in words, not only with a grey dot.
+        BasicText(ColituLoc["server.unreachable"], style = PingTextStyle, maxLines = 1)
         return
     }
     AnimatedContent(
@@ -1394,34 +1386,10 @@ private val PingTextStyle = TextStyle(
 
 @Composable
 private fun PingView(ms: Int?) {
-    val color = when {
-        ms == null -> ColituColors.dim
-        ms < 60 -> ColituColors.success.copy(alpha = 0.8f)
-        ms < 150 -> ColituColors.warning.copy(alpha = 0.8f)
-        else -> ColituColors.danger.copy(alpha = 0.8f)
-    }
-    val bars = when {
-        ms == null -> 0
-        ms < 60 -> 4
-        ms < 100 -> 3
-        ms < 200 -> 2
-        else -> 1
-    }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Row(verticalAlignment = Alignment.Bottom) {
-            for (i in 0 until 4) {
-                Box(
-                    Modifier
-                        .width(3.dp)
-                        .height((5 + i * 3).dp)
-                        .clip(RoundedCornerShape(1.5.dp))
-                        .background(if (i < bars) color else ColituColors.lineStrong),
-                )
-                if (i < 3) Spacer(Modifier.width(2.dp))
-            }
-        }
-        Spacer(Modifier.width(7.dp))
-        BasicText(if (ms == null) "—" else "$ms ms", style = PingTextStyle, maxLines = 1)
+        Box(Modifier.size(7.dp).clip(CircleShape).background(pingColor(ms)?.copy(alpha = 0.9f) ?: ColituColors.lineStrong))
+        Spacer(Modifier.width(6.dp))
+        BasicText(if (ms == null) "—" else "$ms ${ColituLoc["unit.ms"]}", style = PingTextStyle, maxLines = 1)
     }
 }
 

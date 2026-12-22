@@ -107,6 +107,7 @@ fun PassportScreen(c: ColituController, onBack: () -> Unit, onConnect: () -> Uni
     var panel by rememberSaveable { mutableStateOf<PassportPanel?>(null) }
     var identityOpen by rememberSaveable { mutableStateOf(false) }
     var duelOpen by rememberSaveable { mutableStateOf(false) }
+    var freezeAsk by rememberSaveable { mutableStateOf(false) }
     var introOpen by rememberSaveable { mutableStateOf(!com.v2ray.ang.colitu.data.PassportSocial.introSeen) }
     BackHandler { onBack() }
     LaunchedEffect(c.connected) {
@@ -167,7 +168,26 @@ fun PassportScreen(c: ColituController, onBack: () -> Unit, onConnect: () -> Uni
                 }
             }
             SpecialStamps()
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(22.dp))
+            // Freeze: the same as the X on the Home card, from inside the Passport.
+            com.v2ray.ang.colitu.design.ColituPanel(
+                padding = androidx.compose.foundation.layout.PaddingValues(14.dp),
+                radius = com.v2ray.ang.colitu.design.ColituRadius.md,
+                onClick = { freezeAsk = true },
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ColituIcon(ColituIcons.Snowflake, ColituColors.muted, 20.dp)
+                    Spacer(Modifier.width(12.dp))
+                    androidx.compose.foundation.layout.Column(Modifier.weight(1f)) {
+                        CText(loc["passport.freeze.title"], ColituText.label, maxLines = 1)
+                        Spacer(Modifier.height(2.dp))
+                        CText(loc["passport.freeze.sub"], ColituText.small, color = ColituColors.dim, maxLines = 3)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    ColituIcon(ColituIcons.ChevronRight, ColituColors.dim, 16.dp)
+                }
+            }
+            Spacer(Modifier.height(22.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 ColituIcon(ColituIcons.Lock, ColituColors.dim, 12.dp)
                 Spacer(Modifier.width(6.dp))
@@ -198,6 +218,21 @@ fun PassportScreen(c: ColituController, onBack: () -> Unit, onConnect: () -> Uni
         }
     }
     if (duelOpen) DuelDialog { duelOpen = false }
+    if (freezeAsk) {
+        ColituConfirmDialog(
+            title = loc["passport.freeze.confirm"],
+            message = loc["passport.freeze.message"],
+            confirm = loc["passport.freeze.button"],
+            cancel = loc["auth.web.cancel"],
+            destructive = true,
+            onConfirm = {
+                freezeAsk = false
+                leavePassport()
+                onBack()
+            },
+            onDismiss = { freezeAsk = false },
+        )
+    }
     openCode?.let { code ->
         val stamp = ColituPassport.allStamps.first { it.code == code }
         StampSheet(
