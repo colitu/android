@@ -24,6 +24,7 @@ object ColituQuickStart {
     private const val STORE_ID = "COLITU_SERVERS"
     private const val KEY_UNTIL = "quick_start_until"
     private const val KEY_GUID = "quick_start_guid"
+    private const val KEY_STARTING = "quick_start_starting"
 
     private val store by lazy { MMKV.mmkvWithID(STORE_ID, MMKV.MULTI_PROCESS_MODE) }
 
@@ -37,18 +38,29 @@ object ColituQuickStart {
         store.encode(KEY_UNTIL, graceUntilMs - skewMs)
     }
 
-    fun revoke() {
-        store.removeValuesForKeys(arrayOf(KEY_UNTIL, KEY_GUID))
+    /**
+     * The app is about to start [guid]. Importing it deleted the profile
+     * before it, so until [allow] a VPN process that died here had nothing
+     * Android could restart it with, and the traffic went out unprotected.
+     * Only that restart may use it: nobody has seen it carry traffic yet.
+     */
+    fun starting(guid: String) {
+        store.encode(KEY_STARTING, guid)
     }
 
-    /** The guid that may be started now, or null. */
-    fun startableGuid(now: Long = System.currentTimeMillis()): String? {
-        val until = store.decodeLong(KEY_UNTIL, 0L)
-        val guid = store.decodeString(KEY_GUID)?.takeIf { it.isNotBlank() } ?: return null
-        if (until <= now) return null
-        if (MmkvManager.decodeServerConfig(guid) == null) return null
-        return guid
+    fun revoke() {
+        store.removeValuesForKeys(arrayOf(KEY_UNTIL, KEY_GUID, KEY_STARTING))
     }
+
+    /** The guid that may be started now, or null. [restart]: Android brings back a VPN process that died. */
+    fun startableGuid(now: Long = System.currentTimeMillis(), restart: Boolean = false): String? = choose(
+        until = store.decodeLong(KEY_UNTIL, 0L), now = now,
+        verified = store.decodeString(KEY_GUID), starting = if (restart) store.decodeString(KEY_STARTING) else null,
+        exists = { MmkvManager.decodeServerConfig(it) != null },
+    )
+
+    internal fun choose(until: Long, now: Long, verified: String?, starting: String?, exists: (String) -> Boolean): String? =
+        if (until <= now) null else listOfNotNull(starting, verified).firstOrNull { it.isNotBlank() && exists(it) }
 
     /**
      * Starts the tunnel when the rule allows it and Android's VPN consent is

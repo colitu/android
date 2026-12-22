@@ -46,8 +46,8 @@ android {
         applicationId = "com.colitulu"
         minSdk = 24
         targetSdk = 36
-        versionCode = 32800
-        versionName = "3.2.8" + (if (providers.gradleProperty("colituScreenshotTest").orNull == "true") "-shots" else "")
+        versionCode = 32900
+        versionName = "3.2.9" + (if (providers.gradleProperty("colituScreenshotTest").orNull == "true") "-shots" else "")
         multiDexEnabled = true
 
         val abiFilterList = (properties["ABI_FILTERS"] as? String)?.split(';')

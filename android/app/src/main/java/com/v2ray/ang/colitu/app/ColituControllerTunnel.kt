@@ -153,6 +153,7 @@ internal suspend fun ColituController.startCore(context: Application, plainConfi
         return null
     }
     MmkvManager.setSelectServer(guid)
+    ColituQuickStart.starting(guid)
     val started = CompletableDeferred<String?>().also { pendingStart = it }
     serviceCommandSeen = false
     val startAt = android.os.SystemClock.elapsedRealtime()

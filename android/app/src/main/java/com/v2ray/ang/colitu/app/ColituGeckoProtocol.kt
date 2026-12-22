@@ -4,10 +4,12 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.v2ray.ang.AngApplication
 import com.v2ray.ang.colitu.api.ColituApiClient
 import com.v2ray.ang.colitu.data.ColituGeckoConfigResult
 import com.v2ray.ang.colitu.data.ColituGeckoOffer
 import com.v2ray.ang.colitu.data.ColituGeckoRules
+import com.v2ray.ang.colitu.data.ColituGeckoRuntime
 import com.v2ray.ang.colitu.data.ColituGeckoSignedConfig
 import com.v2ray.ang.colitu.data.ColituGeckoStore
 import com.v2ray.ang.colitu.data.ColituVpnConfig
@@ -15,8 +17,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The ColituGecko protocol in the app's process: the panel's offer
@@ -33,6 +37,8 @@ object ColituGeckoProtocol {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val offerChecked = AtomicBoolean()
     private val loading = AtomicBoolean()
+    /** Counts sign-outs. */
+    private val account = AtomicInteger()
 
     /** The panel's last real answer (Unknown: never asked); the picker lists ColituGecko by it. */
     var offer by mutableStateOf(ColituGeckoStore.offer)
@@ -96,10 +102,24 @@ object ColituGeckoProtocol {
         scope.launch { runCatching { load() } }
     }
 
+    /** The account left: its configuration goes, an answer still on the way is dropped, and the next account is asked about anew. */
+    fun forgetAccount() {
+        account.incrementAndGet()
+        ColituGeckoStore.forgetAccount()
+        offer = ColituGeckoOffer.Unknown
+        offerChecked.set(false)
+    }
+
     private suspend fun load(): ColituGeckoConfigResult {
+        val asked = account.get()
         val result = withTimeoutOrNull(ColituGeckoRules.CONFIG_WAIT_MS) {
-            ColituGeckoConfigResult.fromApi(runCatching { ColituApiClient.get(CONFIG_PATH, direct = true) }.getOrNull())
+            val key = withContext(Dispatchers.IO) { ColituGeckoRuntime.deviceKey(AngApplication.application) }
+            ColituGeckoConfigResult.fromApi(
+                runCatching { ColituApiClient.get(CONFIG_PATH, headers = ColituGeckoRules.requestHeaders(key), direct = true) }.getOrNull(),
+                key?.public,
+            )
         } ?: ColituGeckoConfigResult.UNKNOWN
+        if (account.get() != asked) return ColituGeckoConfigResult.UNKNOWN
         ColituGeckoStore.remember(result)
         offer = ColituGeckoStore.offer
         Log.w(TAG, "Colitu: Gecko: panel answered ${result.offer}")

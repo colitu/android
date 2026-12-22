@@ -27,5 +27,20 @@ internal object ColituPassiveCall {
         return ColituApiClient.ApiResult.Success(parsed, code, rawBody = if (signature != null) body else null, signature = signature)
     }
 
+    /**
+     * The access token the panel last refused. It is not sent again: the main
+     * process renews it, and until it has, every further call would only come
+     * back 401 (a phone asked once a minute for as long as Gecko ran).
+     */
+    class RefusedToken {
+        @Volatile private var refused: String? = null
+
+        fun mayUse(token: String): Boolean = token != refused
+
+        fun answered(token: String, code: Int) {
+            if (code == 401) refused = token
+        }
+    }
+
     val noToken = ColituApiClient.ApiResult.Error(401, "no_token", isAuthError = true)
 }

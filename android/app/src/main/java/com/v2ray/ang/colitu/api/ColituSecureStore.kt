@@ -1,5 +1,7 @@
 package com.v2ray.ang.colitu.api
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -30,7 +32,21 @@ object ColituSecureStore {
     private const val ALIAS = "colitu_client_secrets_v1"
     private const val FILE = "colitu_secure"
     private const val SOFT_MARKER = "s1."
-    private val preferences by lazy { AngApplication.application.getSharedPreferences(FILE, 0) }
+
+    /**
+     * The main process owns this file; the VPN process only reads it, and has
+     * to see what the main one wrote since (a renewed access token): with the
+     * plain mode it kept its first copy for as long as the tunnel ran.
+     */
+    private val ownsFile by lazy {
+        runCatching { ':' !in File("/proc/self/cmdline").readText().substringBefore('\u0000') }.getOrDefault(true)
+    }
+    private val own by lazy { AngApplication.application.getSharedPreferences(FILE, 0) }
+    private val preferences: SharedPreferences
+        get() = if (ownsFile) own else {
+            @Suppress("DEPRECATION")
+            AngApplication.application.getSharedPreferences(FILE, Context.MODE_MULTI_PROCESS)
+        }
 
     @Volatile private var keystoreKey: SecretKey? = null
     @Volatile private var softwareKey: SecretKey? = null

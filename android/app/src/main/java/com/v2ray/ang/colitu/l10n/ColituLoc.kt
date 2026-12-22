@@ -636,6 +636,8 @@ object ColituLoc {
         "settings.protection" to arrayOf("Защита", "Koruma", "Protection", "保护"),
         "settings.dnsAlways" to arrayOf("Защита от утечек DNS всегда активна", "DNS sızıntı koruması her zaman açık", "DNS leak protection is always on", "DNS 泄漏保护始终开启"),
         "settings.alwaysOnShort" to arrayOf("Android держит VPN всегда включённым", "Android VPN'i hep açık tutar", "Android keeps the VPN on at all times", "Android 始终保持 VPN 开启"),
+        "settings.geckoSecond" to arrayOf("Запас через мобильный интернет", "Mobil veri yedeği", "Mobile data backup", "移动数据备用连接"),
+        "settings.geckoSecondShort" to arrayOf("Для ColituGecko: если Wi-Fi пропадёт, VPN перейдёт на мобильный интернет. Расходует трафик и заряд.", "ColituGecko için: Wi-Fi kesilirse VPN mobil veriye geçer. Mobil veri ve pil harcar.", "For ColituGecko: if Wi-Fi drops, the VPN moves to mobile data. Uses mobile data and battery.", "用于 ColituGecko：Wi-Fi 中断时，VPN 会切换到移动数据。会消耗移动数据和电量。"),
         "settings.warmSpareShort" to arrayOf("Запасной канал на случай сбоя", "Arıza için hazır yedek hat", "A second path ready if the first fails", "主路径故障时的备用路径"),
         "settings.helpRow" to arrayOf("Помощь и поддержка", "Yardım ve destek", "Help and support", "帮助与支持"),
         "settings.dataPrivacy" to arrayOf("Данные и приватность", "Veri ve gizlilik", "Data and privacy", "数据与隐私"),

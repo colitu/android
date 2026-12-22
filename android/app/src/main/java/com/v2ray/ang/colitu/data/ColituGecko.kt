@@ -69,8 +69,40 @@ enum class ColituGeckoOffer {
  * `X-Gecko-Config-Signature` header that covers them. A secret: memory and
  * the sealed store only, never logged.
  */
-class ColituGeckoSignedConfig(val body: ByteArray, val signature: String) {
+class ColituGeckoSignedConfig(
+    val body: ByteArray,
+    val signature: String,
+    /** The public device key the request named (its tickets are bound to it); null: tickets anyone could use. */
+    val deviceKey: String? = null,
+) {
+    fun boundTo(deviceKey: String?) = ColituGeckoSignedConfig(body, signature, deviceKey)
+
     override fun toString() = "signed gecko config (redacted)"
+}
+
+/**
+ * The key only this device holds (protocol version 1): the panel binds the
+ * tickets to [public], so a stolen configuration opens no session without
+ * [seed]. [public] is the value of the `X-Gecko-Device-Key` header.
+ */
+class ColituGeckoDeviceKey(val seed: String, val public: String) {
+    override fun toString() = "gecko device key (redacted)"
+
+    companion object {
+        private val SEED = Regex("^[0-9a-f]{64}$")
+        private val PUBLIC = Regex("^01[0-9a-f]{64}$")
+
+        /** The line `gecko-client -new-device-key` writes (the stored form too); null for anything else. */
+        fun parse(json: String?): ColituGeckoDeviceKey? = runCatching {
+            val o = JsonParser.parseString(json ?: return null).asJsonObject
+            ColituGeckoDeviceKey(o.get("seed").asString, o.get("public").asString).takeIf { SEED.matches(it.seed) && PUBLIC.matches(it.public) }
+        }.getOrNull()
+    }
+
+    fun toJson(): String = JsonObject().apply {
+        addProperty("seed", seed)
+        addProperty("public", public)
+    }.toString()
 }
 
 /** What the app kept of earlier runs and gives gecko-client back at its start (F-14, F-15). */
@@ -100,8 +132,9 @@ class ColituGeckoConfigResult(val offer: ColituGeckoOffer, val config: ColituGec
         }
 
         /** The same for an [ColituApiClient.ApiResult]: the exact body bytes and the header, never the parsed object. */
-        fun fromApi(result: ColituApiClient.ApiResult<JsonObject>?): ColituGeckoConfigResult = when (result) {
+        fun fromApi(result: ColituApiClient.ApiResult<JsonObject>?, deviceKey: String? = null): ColituGeckoConfigResult = when (result) {
             is ColituApiClient.ApiResult.Success -> fromHttp(200, result.rawBody, result.signature)
+                .let { ColituGeckoConfigResult(it.offer, it.config?.boundTo(deviceKey), it.reason) }
             is ColituApiClient.ApiResult.Error -> fromHttp(result.code, null)
             null -> UNKNOWN
         }
@@ -133,6 +166,10 @@ data class ColituGeckoEvent(
     // config / skin_revs only (F-14, F-15).
     val issued: Long? = null,
     val revs: Map<String, Long>? = null,
+    // memory only: gecko-client's own record of which entries failed on which network; stays on the device.
+    val memory: String? = null,
+    // second_network only.
+    val active: Boolean? = null,
 ) {
     fun describe(): String = when (kind) {
         "session" -> "session (anchor ${anchor ?: "?"}, bootstrap ${bootstrap ?: "?"})"
@@ -143,6 +180,8 @@ data class ColituGeckoEvent(
         "config" -> "configuration accepted (issued ${issued ?: "?"})"
         "config_refused" -> "configuration refused (${reason ?: "?"}); the last valid one stays"
         "skin_revs" -> "skin revisions (${revs?.size ?: 0} skins)"
+        "memory" -> "network memory (${memory?.length ?: 0} chars)"
+        "second_network" -> if (active == true) "carried by mobile data now" else "back on the first network"
         else -> kind
     }
 
@@ -153,7 +192,10 @@ data class ColituGeckoEvent(
 data class ColituGeckoLaunch(val socks: ColituCslAccount)
 
 /** Gecko for one core start: the core config with Gecko, the launch, and the panel's configuration (a secret). */
-class ColituGeckoPlan(val coreConfig: String, val launch: ColituGeckoLaunch, val config: ColituGeckoSignedConfig, val floor: ColituGeckoFloor = ColituGeckoFloor()) {
+class ColituGeckoPlan(
+    val coreConfig: String, val launch: ColituGeckoLaunch, val config: ColituGeckoSignedConfig, val floor: ColituGeckoFloor = ColituGeckoFloor(),
+    val deviceKey: ColituGeckoDeviceKey? = null,
+) {
     override fun toString() = "gecko plan ${launch.socks} (configuration redacted)"
 }
 
@@ -202,6 +244,18 @@ object ColituGeckoRules {
     val CONFIG_KEYS: Map<Int, String> = sortedMapOf(
         1 to "e0a6c63f2313311887b9e7e7f670390af3a16e8a9249b7d97b6ad32426615faa",
     )
+
+    /** Names the device's public key in a configuration request. */
+    const val DEVICE_KEY_HEADER = "X-Gecko-Device-Key"
+
+    fun requestHeaders(deviceKey: ColituGeckoDeviceKey?): Map<String, String> =
+        if (deviceKey == null) emptyMap() else mapOf(DEVICE_KEY_HEADER to deviceKey.public)
+
+    /** How long gecko-client gets to close its sessions (the entry frees this device's place at once) before it is ended. */
+    const val CLOSE_MS = 1_500L
+
+    /** gecko-client's network memory above this size is not kept. */
+    const val MAX_MEMORY_CHARS = 256 * 1024
 
     /** Public resolvers after the phone network's own, for gecko-client's lookups (COLITU_DNS). */
     val FALLBACK_DNS = listOf("1.1.1.1:53", "8.8.8.8:53")
@@ -323,6 +377,8 @@ object ColituGeckoRules {
             "config_refused" -> ColituGeckoEvent(kind, reason = str(body.get("reason"))?.takeIf { it == "signature" || it == "old" } ?: "other")
             "skin_revs" -> ColituGeckoEvent(kind, revs = revs(body.get("revs")))
             "lost" -> ColituGeckoEvent(kind)
+            "memory" -> body.get("memory")?.takeIf { it.isJsonObject }?.toString()?.takeIf { it.length <= MAX_MEMORY_CHARS }?.let { ColituGeckoEvent(kind, memory = it) }
+            "second_network" -> ColituGeckoEvent(kind, active = bool(body.get("active")))
             else -> null
         }
     }
@@ -416,10 +472,15 @@ object ColituGeckoRules {
      * (`config_b64`) with its signature (`config_sig`), and what the app kept
      * from earlier runs: the highest accepted `issued` (`min_issued`) and the
      * highest skin revisions (`skin_floor`), both left out when there are none.
+     * Then the device key's seed, the networks the device is on and what
+     * gecko-client remembered about networks ([memory], a JSON object).
      * One line.
      */
     @OptIn(ExperimentalEncodingApi::class)
-    fun secrets(launch: ColituGeckoLaunch, config: ColituGeckoSignedConfig, floor: ColituGeckoFloor = ColituGeckoFloor()): String = JsonObject().apply {
+    fun secrets(
+        launch: ColituGeckoLaunch, config: ColituGeckoSignedConfig, floor: ColituGeckoFloor = ColituGeckoFloor(),
+        deviceKey: ColituGeckoDeviceKey? = null, networks: ColituGeckoNetworkState = ColituGeckoNetworkState(), maySecond: Boolean = false, memory: String? = null,
+    ): String = JsonObject().apply {
         addProperty("socks_user", launch.socks.user)
         addProperty("socks_password", launch.socks.password)
         addProperty("config_b64", Base64.encode(config.body))
@@ -428,6 +489,9 @@ object ColituGeckoRules {
         if (floor.skinFloor.isNotEmpty()) {
             add("skin_floor", JsonObject().also { map -> floor.skinFloor.toSortedMap().forEach { (skin, rev) -> map.addProperty(skin, rev) } })
         }
+        deviceKey?.let { addProperty("device_key", it.seed) }
+        ColituGeckoNetworkRules.addTo(this, networks, maySecond)
+        memory?.let { json -> runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull()?.let { add("memory", it) } }
     }.toString() + "\n"
 
     /** A later standard-input line: a new configuration replaces the running one (if it verifies). */
@@ -650,7 +714,12 @@ object ColituGeckoStore {
     private const val KEY_ACTIVE = "active"
     private const val KEY_FAILED_AT = "failed_at"
     private const val KEY_FAILURE = "failure"
+    private const val KEY_DEVICE = "device_key"
+    private const val KEY_MEMORY = "network_memory"
+    private const val KEY_SECOND = "gecko_second_network"
     private const val SEAL_CONTEXT = "colitu-gecko-v1"
+    private const val SEAL_DEVICE = "colitu-gecko-device-v1"
+    private const val SEAL_MEMORY = "colitu-gecko-memory-v1"
     private val settings by lazy { MMKV.mmkvWithID("COLITU_SETTINGS", MMKV.MULTI_PROCESS_MODE) }
     private val store by lazy { MMKV.mmkvWithID("COLITU_GECKO", MMKV.MULTI_PROCESS_MODE) }
 
@@ -661,6 +730,50 @@ object ColituGeckoStore {
             if (store.containsKey(KEY_ALPHA_MULTIHOP)) store.removeValueForKey(KEY_ALPHA_MULTIHOP)
         }
     }
+
+    /**
+     * The account left this device: its tickets, the key they are bound to
+     * and the panel's answer go with it, so the next account neither uses
+     * them nor can be linked to it. The revisions and the network memory say
+     * nothing about an account and stay.
+     */
+    fun forgetAccount() {
+        runCatching {
+            store.removeValuesForKeys(arrayOf(KEY_CONFIG, KEY_DEVICE, KEY_FETCHED_AT, KEY_FAILED_AT, KEY_FAILURE))
+            settings.removeValueForKey(KEY_OFFER)
+        }
+    }
+
+    /** The user lets Gecko keep a backup connection over mobile data beside Wi-Fi (off until switched on: it costs data and battery). */
+    var secondNetwork: Boolean
+        get() = runCatching { settings.decodeBool(KEY_SECOND, false) }.getOrDefault(false)
+        set(value) {
+            settings.encode(KEY_SECOND, value)
+        }
+
+    /** This device's key; null when none was made yet or it cannot be opened any more. */
+    fun deviceKey(): ColituGeckoDeviceKey? = runCatching {
+        ColituGeckoDeviceKey.parse(ColituSecureStore.openConfig(store.decodeString(KEY_DEVICE) ?: return null, SEAL_DEVICE))
+    }.getOrNull()
+
+    /** The stored key, or the one [make] gives, stored; the interprocess lock keeps two processes from making one each. */
+    fun deviceKey(make: () -> ColituGeckoDeviceKey?): ColituGeckoDeviceKey? = deviceKey() ?: runCatching {
+        store.lock()
+        try {
+            deviceKey() ?: make()?.also { store.encode(KEY_DEVICE, ColituSecureStore.sealConfig(it.toJson(), SEAL_DEVICE)) }?.let { deviceKey() }
+        } finally {
+            store.unlock()
+        }
+    }.getOrNull()
+
+    /** gecko-client's network memory, as it gave it. */
+    var memory: String?
+        get() = runCatching { ColituSecureStore.openConfig(store.decodeString(KEY_MEMORY) ?: return null, SEAL_MEMORY) }.getOrNull()
+        set(value) {
+            runCatching {
+                if (value == null) store.removeValueForKey(KEY_MEMORY) else store.encode(KEY_MEMORY, ColituSecureStore.sealConfig(value, SEAL_MEMORY))
+            }
+        }
 
     var offer: ColituGeckoOffer
         get() = runCatching { ColituGeckoOffer.valueOf(settings.decodeString(KEY_OFFER, null) ?: "Unknown") }.getOrDefault(ColituGeckoOffer.Unknown)
@@ -717,21 +830,23 @@ object ColituGeckoStore {
         }
     }
 
-    /** Signature, a line break, the body in base64: sealed as one string. */
+    /** Signature, body in base64, and the device key it is bound to when there is one, a line each: sealed as one string. */
     @OptIn(ExperimentalEncodingApi::class)
-    internal fun pack(config: ColituGeckoSignedConfig): String = config.signature + "\n" + Base64.encode(config.body)
+    internal fun pack(config: ColituGeckoSignedConfig): String =
+        listOfNotNull(config.signature, Base64.encode(config.body), config.deviceKey).joinToString("\n")
 
     @OptIn(ExperimentalEncodingApi::class)
     internal fun unpack(packed: String): ColituGeckoSignedConfig? {
-        val parts = packed.split("\n", limit = 2)
-        if (parts.size != 2) return null
+        val parts = packed.split("\n")
+        if (parts.size !in 2..3) return null
         val body = runCatching { Base64.decode(parts[1]) }.getOrNull()
-        return ColituGeckoRules.sign(body, parts[0])
+        return ColituGeckoRules.sign(body, parts[0])?.boundTo(parts.getOrNull(2))
     }
 
+    /** The stored configuration; null too when its tickets are bound to a key this device no longer has. */
     fun config(): ColituGeckoSignedConfig? = runCatching {
         val sealed = store.decodeString(KEY_CONFIG) ?: return null
-        unpack(ColituSecureStore.openConfig(sealed, SEAL_CONTEXT))
+        unpack(ColituSecureStore.openConfig(sealed, SEAL_CONTEXT))?.takeIf { it.deviceKey == null || it.deviceKey == deviceKey()?.public }
     }.getOrNull()
 
     /** The highest accepted `issued` and the highest skin revisions kept across runs; both only ever go up. */
@@ -767,11 +882,23 @@ object ColituGeckoRuntime {
     private val lock = Any()
     @Volatile private var process: Process? = null
     @Volatile private var stdin: BufferedWriter? = null
+    @Volatile private var networks: ColituGeckoNetworks? = null
     private val generation = AtomicInteger()
     private val refreshedAt = AtomicLong()
     private val refreshing = AtomicBoolean()
 
     fun binary(context: Context): File = File(context.applicationInfo.nativeLibraryDir, ColituGeckoRules.FILE_NAME)
+
+    /** This device's key, made by gecko-client the first time (Android has no Ed25519 before 13); null: requests go without one. */
+    fun deviceKey(context: Context): ColituGeckoDeviceKey? = ColituGeckoStore.deviceKey {
+        runCatching {
+            val proc = ProcessBuilder(binary(context).absolutePath, "-new-device-key").start()
+            // A gecko-client that hangs must not hold the caller (nor the store's lock) for ever.
+            Thread({ Thread.sleep(3_000); proc.destroy() }, "colitu-gecko-key").apply { isDaemon = true }.start()
+            proc.outputStream.close()
+            proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readLine() }.let(ColituGeckoDeviceKey::parse)
+        }.getOrNull().also { if (it == null) Log.w(TAG, "Colitu: Gecko: no device key") }
+    }
 
     val running: Boolean get() = process?.isRunning() == true
 
@@ -795,7 +922,7 @@ object ColituGeckoRuntime {
         val off = ColituGeckoRules.offReason(offer, binary(context).exists())
         if (off == null) {
             val core = ColituGeckoRules.geckoOnly(content, socks)
-            if (core != null) return ColituGeckoPlan(core, ColituGeckoLaunch(socks), config!!, ColituGeckoStore.floor())
+            if (core != null) return ColituGeckoPlan(core, ColituGeckoLaunch(socks), config!!, ColituGeckoStore.floor(), ColituGeckoStore.deviceKey())
         }
         val reason = off ?: "the core config could not take Gecko"
         Log.w(TAG, "Colitu: Gecko: cannot start ($reason)")
@@ -814,7 +941,14 @@ object ColituGeckoRuntime {
         stop()
         val gen = generation.incrementAndGet()
         val started = System.currentTimeMillis()
-        val secrets = runCatching { ColituGeckoRules.secrets(plan.launch, plan.config, plan.floor) }.getOrElse {
+        val maySecond = ColituGeckoStore.secondNetwork
+        val watch = ColituGeckoNetworks(context, maySecond) { before, after ->
+            if (generation.get() == gen) ColituGeckoNetworkRules.line(before, after, maySecond)?.let(::sendLine)
+        }
+        val secrets = runCatching {
+            ColituGeckoRules.secrets(plan.launch, plan.config, plan.floor, plan.deviceKey, watch.start(), maySecond, ColituGeckoStore.memory)
+        }.getOrElse {
+            watch.stop()
             fail(gen, "unusable Gecko configuration", onFailure)
             return
         }
@@ -826,6 +960,7 @@ object ColituGeckoRuntime {
                 }
                 .start()
         }.getOrElse {
+            watch.stop()
             fail(gen, "gecko-client could not start (${it.javaClass.simpleName})", onFailure)
             return
         }
@@ -833,6 +968,7 @@ object ColituGeckoRuntime {
         synchronized(lock) {
             process = proc
             stdin = writer
+            networks = watch
         }
         runCatching {
             writer.write(secrets)
@@ -871,6 +1007,8 @@ object ColituGeckoRuntime {
                                 "session" -> if (event.bootstrap == false) session.set(true)
                                 "need_config" -> if (generation.get() == gen) refreshConfig(event.reason ?: "other")
                                 "config", "skin_revs" -> if (generation.get() == gen) ColituGeckoStore.remember(event.issued, event.revs)
+                                // Also from a gecko-client that is closing: it writes its memory last.
+                                "memory" -> ColituGeckoStore.memory = event.memory
                                 "grip" -> ColituGeckoReports.add(event, System.currentTimeMillis())
                                 "grip_end" -> ColituGeckoReports.addEnd(event, System.currentTimeMillis())
                             }
@@ -910,8 +1048,9 @@ object ColituGeckoRuntime {
     }
 
     /** Hands the running gecko-client a new configuration; false when none runs. */
-    fun sendConfig(config: ColituGeckoSignedConfig): Boolean {
-        val line = ColituGeckoRules.configLine(config)
+    fun sendConfig(config: ColituGeckoSignedConfig): Boolean = sendLine(ColituGeckoRules.configLine(config))
+
+    private fun sendLine(line: String): Boolean {
         synchronized(lock) {
             val writer = stdin ?: return false
             if (process?.isRunning() != true) return false
@@ -922,20 +1061,39 @@ object ColituGeckoRuntime {
         }
     }
 
-    /** Stops gecko-client (if any): its standard input is closed (it then exits), then it is ended. Not reported as a failure. */
+    /** Stops gecko-client (if any). Not reported as a failure. */
     fun stop() {
         generation.incrementAndGet()
+        end()
+    }
+
+    /**
+     * Closes gecko-client's standard input: it then closes its sessions and
+     * exits. Only one that does not within [ColituGeckoRules.CLOSE_MS] is
+     * ended. (Ended at once, it left its session behind at the exit for about
+     * 90 s; after a few quick reconnects the exit refused the device.)
+     */
+    private fun end() {
         val proc: Process?
         val writer: BufferedWriter?
+        val watch: ColituGeckoNetworks?
         synchronized(lock) {
             proc = process
             writer = stdin
+            watch = networks
             process = null
             stdin = null
+            networks = null
         }
         ColituGeckoStore.active = false
+        watch?.stop()
         runCatching { writer?.close() }
-        runCatching { proc?.destroy() }
+        if (proc == null) return
+        Thread({
+            val until = System.nanoTime() + ColituGeckoRules.CLOSE_MS * 1_000_000
+            while (proc.isRunning() && System.nanoTime() < until) Thread.sleep(50)
+            runCatching { proc.destroy() }
+        }, "colitu-gecko-end").apply { isDaemon = true }.start()
     }
 
     /**
@@ -952,7 +1110,11 @@ object ColituGeckoRuntime {
         scope.launch {
             try {
                 Log.w(TAG, "Colitu: Gecko: new configuration requested ($reason)")
-                val result = ColituGeckoConfigResult.fromApi(runCatching { ColituApiClient.getPassive(CONFIG_PATH, direct = true) }.getOrNull())
+                val key = ColituGeckoStore.deviceKey()
+                val result = ColituGeckoConfigResult.fromApi(
+                    runCatching { ColituApiClient.getPassive(CONFIG_PATH, direct = true, headers = ColituGeckoRules.requestHeaders(key)) }.getOrNull(),
+                    key?.public,
+                )
                 ColituGeckoStore.remember(result)
                 if (result.offer == ColituGeckoOffer.Offered) ColituGeckoReports.resume()
                 val config = result.config
@@ -971,17 +1133,7 @@ object ColituGeckoRuntime {
         if (!generation.compareAndSet(gen, gen + 1)) return
         ColituGeckoStore.markFailed(reason)
         Log.w(TAG, "Colitu: Gecko: failed ($reason); the core keeps the Gecko-only config, the connect flow decides")
-        val proc: Process?
-        val writer: BufferedWriter?
-        synchronized(lock) {
-            proc = process
-            writer = stdin
-            process = null
-            stdin = null
-        }
-        ColituGeckoStore.active = false
-        runCatching { writer?.close() }
-        runCatching { proc?.destroy() }
+        end()
         onFailure(reason)
     }
 

@@ -172,12 +172,14 @@ object ColituApiClient {
      * and it never touches the tokens or the session state. No token, a 401/403
      * or any failure is just an [ApiResult.Error] for the caller to ignore.
      */
-    suspend fun getPassive(path: String, direct: Boolean = false): ApiResult<JsonObject> = withContext(Dispatchers.IO) {
-        if (ColituTokenManager.getAccessToken().isNullOrBlank()) return@withContext ColituPassiveCall.noToken
+    suspend fun getPassive(path: String, direct: Boolean = false, headers: Map<String, String> = emptyMap()): ApiResult<JsonObject> = withContext(Dispatchers.IO) {
+        val token = passiveToken() ?: return@withContext ColituPassiveCall.noToken
         try {
             val builder = Request.Builder().url(buildUrl(path)).get()
             if (direct) builder.tag(DirectCall::class.java, DirectCall)
+            headers.forEach(builder::header)
             call(builder.build()).use { response ->
+                refusedToken.answered(token, response.code)
                 ColituPassiveCall.result(response.code, readBody(response), response.header(ColituPassiveCall.GECKO_SIGNATURE_HEADER))
             }
         } catch (e: IOException) {
@@ -185,23 +187,28 @@ object ColituApiClient {
         }
     }
 
+    private val refusedToken = ColituPassiveCall.RefusedToken()
+
+    /** The stored access token for a passive call; null when there is none, or the panel refused this one already. */
+    private fun passiveToken(): String? =
+        ColituTokenManager.getAccessToken()?.takeIf { it.isNotBlank() && refusedToken.mayUse(it) }
+
     /**
      * POST of a JSON [body] with the stored access token as it is, for the VPN
      * process (ColituGecko failure reports; same rules as [getPassive]). The
-     * HTTP status, -1 when there is no token or the network failed.
+     * HTTP status, -1 when there is no usable token or the network failed.
+     * Never renews the token (3.2.4 to 3.2.8 did): this process and the main
+     * one then used up each other's refresh token, which signs the user out.
+     * What it could not see was that the main process had renewed it long ago;
+     * [ColituSecureStore] reads the other process's writes now.
      */
     suspend fun postPassive(path: String, body: String): Int = withContext(Dispatchers.IO) {
-        if (ColituTokenManager.getAccessToken().isNullOrBlank()) return@withContext -1
-        fun request() = Request.Builder().url(buildUrl(path)).post(body.toRequestBody(JSON_TYPE)).build()
+        val token = passiveToken() ?: return@withContext -1
         try {
-            val code = call(request()).use { it.code }
-            // An expired access token is renewed once, as for any call: without
-            // it every Gecko report batch came back 401 until something else
-            // renewed the token (2026-11-29: all report calls in 45 min were 401).
-            // A passive call never ends the session itself.
-            if (code != 401 || !ColituTokenManager.isLoggedIn()) return@withContext code
-            if (refreshMutex.withLock { attemptTokenRefresh() } != RefreshOutcome.Renewed) return@withContext code
-            call(request()).use { it.code }
+            call(Request.Builder().url(buildUrl(path)).post(body.toRequestBody(JSON_TYPE)).build()).use {
+                refusedToken.answered(token, it.code)
+                it.code
+            }
         } catch (e: IOException) {
             -1
         }

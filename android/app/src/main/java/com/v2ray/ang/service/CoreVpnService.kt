@@ -141,7 +141,7 @@ class CoreVpnService : VpnService(), ServiceControl {
         // rule as the tile: only a Colitu profile that is still valid.
         val systemStart = intent == null || intent.action == SERVICE_INTERFACE
         if (systemStart) {
-            val guid = ColituQuickStart.startableGuid()
+            val guid = ColituQuickStart.startableGuid(restart = intent == null)
             if (guid == null) {
                 LogUtil.w(AppConfig.TAG, "StartCore-VPN: no valid Colitu profile for a system start")
                 stopAllService()

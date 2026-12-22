@@ -179,6 +179,27 @@ class ColituController(application: Application) : AndroidViewModel(application)
     }.getOrDefault(true)
 
     /**
+     * The VPN process died without a word (a crash in native code): Android
+     * took the interface down, and "Connected" was a lie with the traffic
+     * going out unprotected. A drop like any other.
+     */
+    private fun onTunnelGone() {
+        LogUtil.w(AppConfig.TAG, "Colitu: no VPN interface while connected: the VPN process died")
+        serviceUp = false
+        serviceHeld = false
+        status = VpnStatus.Disconnected
+        clearSession()
+        onUnexpectedDrop(unprotected = true)
+    }
+
+    private val tunnelAlive = ColituTunnelAlive()
+
+    /** Tells [tunnelAlive] at once when a VPN interface goes away; asking Android every second instead would cost battery. */
+    private val vpnWatch = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) = tunnelAlive.lost()
+    }
+
+    /**
      * The ping a row shows. With the VPN on only one measured in the last 30 min (outside the
      * tunnel, or the last one with the VPN off); else "— ms".
      */
@@ -312,6 +333,9 @@ class ColituController(application: Application) : AndroidViewModel(application)
     /** Advanced mode shows split tunneling, privacy mode, multihop and the rest; Simple hides them (ColituUiMode). */
     var advancedMode by mutableStateOf(ColituUiMode.advanced)
         internal set
+    /** Gecko may keep a backup connection over mobile data beside Wi-Fi. */
+    var geckoSecondNetwork by mutableStateOf(ColituGeckoStore.secondNetwork)
+        private set
     /** Warm spare: a second path inside the core takes over when the first dies (ColituWarmSpare). */
     var warmSpare by mutableStateOf(ColituWarmSpare.enabled)
         internal set
@@ -546,11 +570,19 @@ class ColituController(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            runCatching {
+                connectivity()?.registerNetworkCallback(
+                    NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
+                    vpnWatch,
+                )
+            }
             while (true) {
                 delay(1000)
                 if (connected && connectedAt > 0) {
                     connectedSeconds = ((System.currentTimeMillis() - connectedAt) / 1000).toInt().coerceAtLeast(0)
                 }
+                if (tunnelAlive.gone(status == VpnStatus.Connected && connectJob?.isActive != true) { systemVpnUp() }) onTunnelGone()
             }
         }
         viewModelScope.launch {
@@ -1116,6 +1148,17 @@ class ColituController(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** Gecko's backup connection over mobile data; gecko-client learns of it at its start, so only a live Gecko connection is rebuilt. */
+    fun setGeckoSecondNetworkEnabled(value: Boolean) {
+        if (geckoSecondNetwork == value) return
+        geckoSecondNetwork = value
+        ColituGeckoStore.secondNetwork = value
+        if (connected && transport == ColituGeckoRules.PROTOCOL) {
+            showToast("${ColituLoc["settings.geckoSecond"]} · ${ColituLoc["settings.saved"]}", error = false)
+            startConnectFlow()
+        }
+    }
+
     fun setAutoAlphaEnabled(value: Boolean) {
         if (autoAlpha == value) return
         autoAlpha = value
@@ -1318,6 +1361,7 @@ class ColituController(application: Application) : AndroidViewModel(application)
             runCatching { connectivity()?.unregisterNetworkCallback(networkCallback) }
             networkCallbackRegistered = false
         }
+        runCatching { connectivity()?.unregisterNetworkCallback(vpnWatch) }
         if (receiverRegistered) {
             runCatching { getApplication<Application>().unregisterReceiver(receiver) }
             receiverRegistered = false

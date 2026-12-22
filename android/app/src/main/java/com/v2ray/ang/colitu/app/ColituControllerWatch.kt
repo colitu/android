@@ -153,8 +153,10 @@ internal fun ColituController.flushObservations() {
 /**
  * The tunnel went down by itself (not the user, another VPN or the
  * plan): reconnect after [RECONNECT_DELAYS_MS], then show the error.
+ * [unprotected]: no interface is left that could hold the traffic back, so
+ * the first reconnect does not wait.
  */
-internal fun ColituController.onUnexpectedDrop() {
+internal fun ColituController.onUnexpectedDrop(unprotected: Boolean = false) {
     if (userStopped || denial != null || planRequired || devicePause != null) return
     LogUtil.w(AppConfig.TAG, "Colitu: the tunnel dropped by itself, reconnecting")
     ColituMetrics.count("unexpected_disconnects")
@@ -168,12 +170,12 @@ internal fun ColituController.onUnexpectedDrop() {
     beginMetricRecovery(android.os.SystemClock.elapsedRealtime(), protocol = null, detected = false, nodeId = up?.first, failedProtocol = up?.second)
     reconnectAttempt = 0
     resumeOnNetwork = false
-    if (!scheduleReconnect()) showToast(ColituLoc["info.disconnected"], error = false)
+    if (!scheduleReconnect(atOnce = unprotected)) showToast(ColituLoc["info.disconnected"], error = false)
 }
 
 /** Starts the next automatic reconnect after its delay; false once they are used up. */
-internal fun ColituController.scheduleReconnect(): Boolean {
-    val wait = RECONNECT_DELAYS_MS.getOrNull(reconnectAttempt) ?: return false
+internal fun ColituController.scheduleReconnect(atOnce: Boolean = false): Boolean {
+    val wait = RECONNECT_DELAYS_MS.getOrNull(reconnectAttempt)?.let { if (atOnce) 0L else it } ?: return false
     reconnectAttempt++
     verifyJob?.cancel()
     // Per attempt, as in startConnectFlow: left set from the attempt before, an ordinary start
@@ -189,10 +191,12 @@ internal fun ColituController.scheduleReconnect(): Boolean {
     error = null
     connectJob?.cancel()
     connectJob = viewModelScope.launch {
-        // A transport that failed its check is still held.
-        stopService()
+        // Held while the app says "reconnecting": the traffic waits instead of leaving unprotected.
+        // The VPN service ends a hold nobody follows up after a minute by itself.
+        stopService(hold = true)
         delay(wait)
         if (!deviceOnline()) {
+            stopService()
             flushObservations()
             // Nothing to learn while the phone is offline; the network callback resumes.
             reconnecting = false

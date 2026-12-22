@@ -1,5 +1,7 @@
 package com.v2ray.ang.colitu.screens
 
+import android.content.Context
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.v2ray.ang.BuildConfig
 import com.v2ray.ang.colitu.app.ColituController
+import com.v2ray.ang.colitu.app.ColituGeckoProtocol
 import com.v2ray.ang.colitu.app.isFreePlan
 import com.v2ray.ang.colitu.app.planNameOf
 import com.v2ray.ang.colitu.app.safeCall
@@ -457,6 +460,11 @@ private fun AdvancedPage(
             )
         }
         rows.add { ToggleRow(loc["settings.warmSpare"], loc["settings.warmSpareShort"], ColituIcons.Antenna, c.warmSpare, { c.setWarmSpareEnabled(it) }) }
+        if (ColituGeckoProtocol.listed && hasMobileData(context)) {
+            rows.add {
+                ToggleRow(loc["settings.geckoSecond"], loc["settings.geckoSecondShort"], ColituIcons.Antenna, c.geckoSecondNetwork, { c.setGeckoSecondNetworkEnabled(it) })
+            }
+        }
         if (c.cslAvailable) {
             rows.add { ToggleRow(loc["settings.csl"], loc["settings.cslHint"], ColituIcons.Antenna, c.cslAlpha, { c.setCslAlphaEnabled(it) }) }
             rows.add { ToggleRow(loc["settings.autoAlpha"], loc["settings.autoAlphaHint"], ColituIcons.Antenna, c.autoAlpha, { c.setAutoAlphaEnabled(it) }) }
@@ -758,3 +766,7 @@ private fun DeviceRow(device: ColituDevice, onActivate: () -> Unit, onRemove: ()
         ) { ColituIcon(ColituIcons.XCircleOutline, ColituColors.dim, 20.dp, description = loc["account.remove"]) }
     }
 }
+
+/** A phone (or tablet with a SIM slot); TVs and Wi-Fi tablets have no mobile data to fall back on. */
+private fun hasMobileData(context: Context): Boolean =
+    context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
